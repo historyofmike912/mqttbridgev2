@@ -1,0 +1,785 @@
+# Electracom "MQTT Translation" (UDMI 1.5.2 with project variations).
+#
+#  - Topic site/system/floor/device/<type>, e.g. hv/bms/03/ahu-1003001/state.
+#    Segments come from the integration's asset mapping (group.asset.site,
+#    .system, .floor; the device id is the asset's `device`). Empty segments
+#    are dropped, so a project can leave fields out of the topic.
+#    Without an asset row, a segment can come from the point's place in the
+#    BMS instead, with a relative path (site_path, system_path, floor_path,
+#    device_path): "~parent/displayName", "~parent/~parent/displayName", or
+#    "tag:<attribute>" for semantic tags. See $relPath in docs/templates.md.
+#    The config subscription follows: it accepts topics of every depth (one
+#    pattern per depth), so a device whose topic drops a segment still gets
+#    its config. `when` then requires exactly the topic we publish under.
+#    A site, system, floor or device that contains "/", "+", "#" or whitespace
+#    is an error (the message is not published, and preview and status say
+#    why) instead of a topic with extra levels that config can never reach.
+#  - NF → broker: state, metadata, events/pointset. Broker → NF: config.
+#  - One message per asset; points are a map keyed by DBO-style names (from
+#    the point templates' `name`).
+#  - Timestamps carry the site's local offset (timezone parameter).
+#  - config writes use `value` (not `set_value`) and set sample_rate_sec for
+#    pointset and metadata. Broker writes are relinquished after a TTL, give
+#    way to local BMS control (onLocalOverride: yield, detected from other NF
+#    commands and from value changes made outside NF) and can be disabled
+#    entirely (kill switch). A config that leaves a point out (for example one
+#    that only sets sample_rate_sec) does not release that point's broker
+#    write unless release_omitted is on; `"value": null` releases it.
+#  - present_value is cleaned of float32 noise (73.27999877929688 -> 73.28),
+#    or rounded to `decimals` places.
+#  - The gateway's own state (<site>/<device_id>/state) is not part of the
+#    spec; it is only published with publish_gateway_state on.
+#  - An asset row's payload types (`payloadTypes`: metadata, state, pointset,
+#    config) choose which messages that asset gets; empty = all of them.
+#
+# Asset row fields used (integration mapping.assets[]): device, site, system,
+# floor, name (asset name, e.g. MTS-1005001), guid (IFC GUID, ifc://...),
+# location_site (UDMI site name, e.g. GB-LON-HV), room, make, model,
+# serial_no, firmware.
+#
+# Device information in `state` (serial_no, make, model, firmware): the asset
+# row first; else, with device_info_from_device, what the device itself reports
+# (the BACnet Device object's vendor-name, model-name, firmware-revision,
+# serial-number, which the driver copies onto every point as device_prop_*);
+# else default_text.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: udmi-electracom
+  name: UDMI 1.5.2 (Electracom)
+  version: 1.0.0
+  description: Electracom MQTT translation profile of UDMI 1.5.2 (site/system/floor/device topics, metadata payload, local timestamps, config `value` writes).
+  tags: [udmi, electracom, example]
+extends: udmi
+
+parameters:
+  - name: timezone
+    type: string
+    label: Site time zone
+    description: IANA zone (or fixed offset like +01:00) for payload timestamps.
+    default: Europe/London
+    roles: [edge]
+  - name: topic_case
+    type: enum
+    label: Topic case
+    description: Case filter applied to the site and system topic segments.
+    enum: [as-is, lower, upper]
+    default: lower
+    roles: [edge]
+  - name: floor_pad
+    type: integer
+    label: Floor padding
+    description: Left-pad the floor segment with zeros to this width (0 = as-is).
+    default: 2
+    minimum: 0
+    maximum: 6
+    roles: [edge]
+  - name: site
+    type: string
+    label: Default site segment
+    description: Topic site segment when the asset has none.
+    default: ""
+    roles: [edge]
+  - name: system
+    type: string
+    label: Default system segment
+    description: Topic system segment when the asset has none.
+    default: bms
+    roles: [edge]
+  - name: site_name
+    type: string
+    label: UDMI site name
+    description: metadata system.location.site when the asset has no location_site (e.g. GB-LON-HV).
+    default: ""
+    roles: [edge]
+  - name: default_text
+    type: string
+    label: Default for unknown device fields
+    description: Value for make, model, serial number and firmware when neither the asset row nor the device has one.
+    default: not-applicable
+    roles: [edge]
+  - name: device_info_from_device
+    type: boolean
+    label: Read device info from the device
+    description: When the asset row has no make, model, serial_no or firmware, use what the device reports (BACnet vendor-name, model-name, serial-number, firmware-revision).
+    default: true
+    roles: [edge]
+  - name: site_path
+    type: string
+    label: Site segment from the BMS
+    description: 'Relative path for the site segment when the asset row has none, e.g. "~parent/~parent/displayName" or "tag:siteRef". Empty = not used.'
+    default: ""
+    roles: [edge]
+  - name: system_path
+    type: string
+    label: System segment from the BMS
+    description: Relative path for the system segment when the asset row has none. Empty = not used.
+    default: ""
+    roles: [edge]
+  - name: floor_path
+    type: string
+    label: Floor segment from the BMS
+    description: 'Relative path for the floor segment when the asset row has none, e.g. "tag:floorRef". Empty = not used.'
+    default: ""
+    roles: [edge]
+  - name: device_path
+    type: string
+    label: Device id from the BMS
+    description: 'Relative path for the device id, e.g. "~parent/displayName" (the equipment or BACnet device name) or, for Niagara points under a points folder, "~parent/~parent/displayName". An asset row''s device still wins. Empty = the default device id.'
+    default: ""
+    roles: [edge]
+  - name: state_interval
+    type: duration
+    label: State interval
+    description: Periodic state republish (state is also published on operational changes and after each config).
+    default: 15m
+    roles: [edge]
+  - name: publish_metadata
+    default: true
+  - name: writeback_enabled
+    label: Allow broker commands
+    description: Kill switch. Off refuses every config write (and releases held ones on restart).
+    default: true
+  - name: relinquish_after
+    type: duration
+    label: Relinquish broker writes after
+    description: Broker writes are released after this period (0 = keep until the broker clears them or the BMS overrides).
+    default: 30m
+    roles: [edge]
+  - name: sample_rate_sec
+    default: 600
+  - name: release_omitted
+    type: boolean
+    label: Release writes left out of a config
+    description: 'On, a config is the complete set of broker writes for its device, so a point it leaves out (or a config with only sample_rate_sec) is released. Off (default), only `"value": null`, the relinquish period, BMS control or the kill switch release a broker write.'
+    default: false
+    roles: [edge]
+  - name: decimals
+    type: integer
+    label: Decimal places for present_value
+    description: Round present_value to this many decimal places. -1 (default) keeps the value as reported but drops float32 noise (73.27999877929688 becomes 73.28).
+    default: -1
+    minimum: -1
+    maximum: 10
+    roles: [edge]
+  - name: last_config_from
+    type: enum
+    label: state last_config
+    description: "config: the timestamp field of the last applied config (UDMI meaning, default). received: when the bridge received and applied it."
+    enum: [config, received]
+    default: config
+    roles: [edge]
+  - name: device_case
+    type: enum
+    label: Device id case
+    description: Case filter for device ids taken from the BMS (device_path, equipRef). Asset rows are used as written. It changes the device topic segment and the device the config topic must name.
+    enum: [as-is, lower, upper]
+    default: as-is
+    roles: [edge]
+  - name: apply_repeated_config
+    type: boolean
+    label: Apply a repeated config
+    description: "Off (default): a config identical to the last one applied for the device, with the same or an older timestamp, is ignored (a retained or redelivered config), and so is any config older than the last one. On: every config is applied, so a retained config re-applies writes released since."
+    default: false
+    roles: [edge]
+  - name: publish_gateway_state
+    type: boolean
+    label: Publish the gateway state
+    description: Publish this bridge's own state at <site>/<device_id>/state (needs device_id). Not part of the Electracom spec.
+    default: false
+    roles: [edge]
+
+functions:
+  etopic:
+    params: [type]
+    body: >-
+      (
+        $tc := params.topic_case;
+        $c := function($s) { $tc = 'lower' ? $lowercase($s) : ($tc = 'upper' ? $uppercase($s) : $s) };
+        $rp := function($spec) { $spec != '' and $count(points) > 0 ? $relPath(points[0], $spec) };
+        $fl := $string($coalesce(group.asset.floor, $rp(params.floor_path), ''));
+        $fl := $fl != '' and params.floor_pad > 0 ? $pad($fl, params.floor_pad) : $fl;
+        $levels := $filter([$c($string($coalesce(group.asset.site, $rp(params.site_path), params.site))), $c($string($coalesce(group.asset.system, $rp(params.system_path), params.system))), $fl, $string(group.device)], function($v) { $v != '' });
+        $bad := $filter($levels, function($v) { $contains($v, /[\/+#\s]/) });
+        $count($bad) > 0
+          ? $error('topic level "' & $bad[0] & '" contains "/", "+", "#" or whitespace, so it cannot be one MQTT topic level; fix the site, system, floor or device of this asset (asset row, *_path parameter or the default)')
+          : $join($append($levels, type), '/')
+      )
+  lts:
+    params: [ms]
+    body: "$ts(ms, {'zone': params.timezone})"
+  dcase:
+    params: [s]
+    body: "params.device_case = 'lower' ? $lowercase(s) : (params.device_case = 'upper' ? $uppercase(s) : s)"
+  lastcfg:
+    params: [device]
+    body: "($c := params.last_config_from = 'received' ? $udmiConfigReceived(device) : $udmiLastConfig(device); $c ? $lts($c) : '1970-01-01T00:00:00.000Z')"
+
+writePolicy:
+  lifetime: "{{ params.relinquish_after > 0 ? params.relinquish_after : 'none' }}"
+  onLocalOverride: yield
+  # A BMS change counts whether it comes through NF (another command) or not (the BMS front end
+  # or the controller itself): the value must then differ from the broker's for overrideAfter.
+  overrideDetect: [command, value]
+  overrideAfter: 60s
+  contextName: "electracom:{{ group.device }}"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {cov: false}
+      config_apply:
+        selection: false
+        extraneous: false
+        setValueKey: value
+        rateRoutes: [pointset, metadata]
+        logRoute: null
+        replays: "{{ params.apply_repeated_config = true ? 'apply' : 'ignore' }}"
+      writeback:
+        # UDMI treats config as the full document (onAbsent); Electracom only when release_omitted is on.
+        fullDocument: "{{ params.release_omitted = true }}"
+      document:
+        documents:
+          state:
+            interval: "{{ params.state_interval }}"
+            onChange: true
+    export:
+      group: device
+      device: "{{ $dcase($coalesce(params.device_path != '' ? $deviceId($relPath(p, params.device_path)), $deviceId($coalesce($attr(p, 'udmi_device_id'), $attr(p, 'model.equipRef'), $attr(p, 'equipRef'))))) }}"
+    outbound:
+      - name: pointset
+        trigger: [interval]
+        topic: "{{ $etopic('events/pointset') }}"
+        payload:
+          $replace: true
+          timestamp: "{{ $lts(now) }}"
+          version: "1.5.2"
+          points:
+            $eachMap: "{{ points }}"
+            $as: p
+            $if: "{{ $exists(p.value) and p.value != null }}"
+            $key: "{{ p.externalName }}"
+            $value:
+              present_value: "{{ $tidy(p.value, params.decimals) }}"
+      - name: state
+        topic: "{{ $etopic('state') }}"
+        payload:
+          $replace: true
+          timestamp: "{{ $lts(now) }}"
+          version: "1.5.2"
+          system:
+            # UDMI requires last_config; before the first config it is the UDMI "never" value,
+            # the epoch in UTC (in local time it would read as a real 1970 date with an offset).
+            last_config: "{{ $lastcfg(group.device) }}"
+            operation:
+              operational: "{{ $count(points) = 0 or $count(points[quality = 1]) > 0 }}"
+            serial_no: "{{ $coalesce(group.asset.serial_no, group.asset.serial, params.device_info_from_device ? $deviceInfo(points, 'serial'), params.default_text) }}"
+            hardware:
+              make: "{{ $coalesce(group.asset.make, params.device_info_from_device ? $deviceInfo(points, 'make'), params.default_text) }}"
+              model: "{{ $coalesce(group.asset.model, params.device_info_from_device ? $deviceInfo(points, 'model'), params.default_text) }}"
+            software:
+              firmware: "{{ $coalesce(group.asset.firmware, params.device_info_from_device ? $deviceInfo(points, 'firmware'), params.default_text) }}"
+      - name: gateway_state
+        when: "{{ params.device_id != '' and params.publish_gateway_state = true }}"
+        topic: "{{ params.site != '' ? $lowercase(params.site) & '/' : '' }}{{ params.device_id }}/state"
+        payload:
+          $replace: true
+          timestamp: "{{ $lts(now) }}"
+          version: "1.5.2"
+          system:
+            last_config: "{{ $lastcfg(params.device_id) }}"
+            operation: {operational: true}
+            serial_no: "{{ params.serial_no }}"
+            hardware: {make: "{{ params.hardware_make }}", model: "{{ params.hardware_model }}"}
+            software: {firmware: "{{ params.firmware }}"}
+      - name: system
+        description: Not part of the Electracom spec; only used if config_apply.logRoute is set to system.
+        topic: "{{ $etopic('events/system') }}"
+        payload:
+          $replace: true
+          timestamp: "{{ $lts(now) }}"
+          version: "1.5.2"
+          logentries: "{{ event.logentries }}"
+      - name: metadata
+        trigger: [interval]
+        topic: "{{ $etopic('metadata') }}"
+        payload:
+          $replace: true
+          timestamp: "{{ $lts(now) }}"
+          version: "1.5.2"
+          system:
+            location:
+              site: "{{ $coalesce(group.asset.location_site, params.site_name, '$omit') }}"
+              room: "{{ $coalesce(group.asset.room, '$omit') }}"
+            physical_tag:
+              $if: "{{ $exists(group.asset.guid) and $exists(group.asset.name) }}"
+              asset:
+                guid: "{{ group.asset.guid }}"
+                name: "{{ group.asset.name }}"
+          pointset:
+            points:
+              $eachMap: "{{ points }}"
+              $as: p
+              $key: "{{ p.externalName }}"
+              $value:
+                units: "{{ $units(p.units, 'dbo') }}"
+    inbound:
+      - name: config
+        # $etopic drops empty segments (no site, no floor, ...), so config may arrive 2 to 5 levels
+        # deep; one pattern per depth, the device is always the level before "config".
+        topic:
+          - "{site}/{system}/{floor}/{device}/config"
+          - "{l1}/{l2}/{device}/config"
+          - "{l1}/{device}/config"
+          - "{device}/config"
+        # Only config for our own devices, on exactly the topic we publish that device under (site,
+        # system, floor and case as in $etopic): a broker shared with other sites, or a public one,
+        # carries other config messages that match the wildcard subscriptions.
+        knownDevicesOnly: true
+        when: "{{ topic = $etopic('config') }}"
+        write:
+          target: "{{ k }}"
+          device: "{{ t.device }}"
+          value: "{{ pc.value }}"
+
+validation:
+  - {rule: json_schema, schema: "udmi/1.5.2/events_pointset.json", routes: [pointset]}
+  - {rule: json_schema, schema: "udmi/1.5.2/state.json", routes: [state, gateway_state]}
+  - {rule: json_schema, schema: "udmi/1.5.2/metadata.json", routes: [metadata]}
+  - {rule: json_schema, schema: "udmi/1.5.2/events_system.json", routes: [system]}
+
+fixtures:
+  # The base edge fixtures exercise /r/{registry}/d/{device} topics; replaced below.
+  - {name: edge-pointset, role: edge, expect: {}, $remove: true}
+  - {name: edge-pointset-partial-selected, role: edge, expect: {}, $remove: true}
+  - {name: edge-state, role: edge, expect: {}, $remove: true}
+  - {name: edge-state-unconfigured, role: edge, expect: {}, $remove: true}
+  - {name: edge-gateway-state, role: edge, expect: {}, $remove: true}
+  - {name: edge-system-logentries, role: edge, expect: {}, $remove: true}
+  - {name: edge-metadata, role: edge, expect: {}, $remove: true}
+  - {name: edge-metadata-disabled, role: edge, expect: {}, $remove: true}
+  - {name: edge-config-rates-and-selection, role: edge, expect: {}, $remove: true}
+  - {name: edge-config-parse-error, role: edge, expect: {}, $remove: true}
+  - {name: edge-config-etag-mismatch, role: edge, expect: {}, $remove: true}
+
+  # Spec examples (Electracom "MQTT Translation", payload figure), reproduced exactly.
+  - name: electracom-state
+    role: edge
+    route: state
+    given:
+      config_apply: {devices: {mts-1005001: {last_config: "2026-06-25T11:59:39.175Z", points: null, statuses: {}}}}
+    context:
+      group:
+        device: mts-1005001
+        asset: {site: HV, system: bms, floor: "3", name: MTS-1005001, make: Senticon Ltd, model: PMR25-MOD-00-CO2-W}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a1", externalName: zone_air_temperature_sensor, value: 0, quality: 1}
+      now: 1786129965637
+    expect:
+      topic: hv/bms/03/mts-1005001/state
+      payload:
+        timestamp: "2026-08-07T20:12:45.637+01:00"
+        version: "1.5.2"
+        system:
+          last_config: "2026-06-25T12:59:39.175+01:00"
+          operation: {operational: true}
+          serial_no: not-applicable
+          hardware: {make: Senticon Ltd, model: PMR25-MOD-00-CO2-W}
+          software: {firmware: not-applicable}
+      exact: true
+      valid: true
+  - name: electracom-state-unconfigured
+    description: Before any config, last_config is the UDMI "never" value (the epoch in UTC), not a local 1970 time.
+    role: edge
+    route: state
+    context:
+      group:
+        device: mts-1005001
+        asset: {site: HV, system: bms, floor: "3"}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a1", externalName: zone_air_temperature_sensor, value: 0, quality: 1}
+      now: 1786129965637
+    expect:
+      topic: hv/bms/03/mts-1005001/state
+      payload:
+        timestamp: "2026-08-07T20:12:45.637+01:00"
+        system: {last_config: "1970-01-01T00:00:00.000Z"}
+      valid: true
+  - name: electracom-pointset
+    role: edge
+    route: pointset
+    context:
+      group:
+        device: mts-1005001
+        asset: {site: hv, system: bms, floor: "03"}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a1", externalName: zone_air_temperature_sensor, value: 0, units: DEGREES_CELSIUS}
+        - {uuid: "00000000-0000-4000-8000-0000000000a2", externalName: zone_air_relative_humidity_sensor, value: 0, units: PERCENT_RELATIVE_HUMIDITY}
+        - {uuid: "00000000-0000-4000-8000-0000000000a3", externalName: zone_air_pm2pt5_density_sensor, value: 0, units: MICROGRAMS_PER_CUBIC_METER}
+        - {uuid: "00000000-0000-4000-8000-0000000000a4", externalName: zone_air_co2_concentration_sensor, value: 0, units: PARTS_PER_MILLION}
+        - {uuid: "00000000-0000-4000-8000-0000000000a5", externalName: zone_air_tvoc_sensor, value: 0, units: PARTS_PER_BILLION}
+      now: 1786268321512
+    expect:
+      topic: hv/bms/03/mts-1005001/events/pointset
+      payload:
+        timestamp: "2026-08-09T10:38:41.512+01:00"
+        version: "1.5.2"
+        points:
+          zone_air_temperature_sensor: {present_value: 0}
+          zone_air_relative_humidity_sensor: {present_value: 0}
+          zone_air_pm2pt5_density_sensor: {present_value: 0}
+          zone_air_co2_concentration_sensor: {present_value: 0}
+          zone_air_tvoc_sensor: {present_value: 0}
+      exact: true
+      valid: true
+  - name: electracom-metadata
+    role: edge
+    route: metadata
+    context:
+      group:
+        device: mts-1005001
+        asset: {site: hv, system: bms, floor: "03", location_site: GB-LON-HV, room: Basement_Plantroom_B2-01, guid: "ifc://1yPdsIUiz7kQawggHJmv_R", name: MTS-1005001}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a1", externalName: zone_air_temperature_sensor, value: 0, units: DEGREES_CELSIUS}
+        - {uuid: "00000000-0000-4000-8000-0000000000a2", externalName: zone_air_relative_humidity_sensor, value: 0, units: PERCENT_RELATIVE_HUMIDITY}
+        - {uuid: "00000000-0000-4000-8000-0000000000a3", externalName: zone_air_pm2pt5_density_sensor, value: 0, units: MICROGRAMS_PER_CUBIC_METER}
+        - {uuid: "00000000-0000-4000-8000-0000000000a4", externalName: zone_air_co2_concentration_sensor, value: 0, units: PARTS_PER_MILLION}
+        - {uuid: "00000000-0000-4000-8000-0000000000a5", externalName: zone_air_tvoc_sensor, value: 0, units: PARTS_PER_BILLION}
+      now: 1786267103333
+    expect:
+      topic: hv/bms/03/mts-1005001/metadata
+      payload:
+        timestamp: "2026-08-09T10:18:23.333+01:00"
+        version: "1.5.2"
+        system:
+          location: {site: GB-LON-HV, room: Basement_Plantroom_B2-01}
+          physical_tag:
+            asset: {guid: "ifc://1yPdsIUiz7kQawggHJmv_R", name: MTS-1005001}
+        pointset:
+          points:
+            zone_air_temperature_sensor: {units: degrees_celsius}
+            zone_air_relative_humidity_sensor: {units: percent_relative_humidity}
+            zone_air_pm2pt5_density_sensor: {units: micrograms_per_cubic_meter}
+            zone_air_co2_concentration_sensor: {units: parts_per_million}
+            zone_air_tvoc_sensor: {units: parts_per_billion}
+      exact: true
+      valid: true
+  - name: electracom-config
+    description: The spec's config example. Writes use `value`, and all six setpoints of the asset resolve.
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, site: hv, system: bms, floor: "3"}]
+      pointTemplates:
+        - {match: {class: sasp-sp}, name: supply_air_static_pressure_setpoint, writable: true}
+        - {match: {class: sat-sp}, name: supply_air_temperature_setpoint, writable: true}
+        - {match: {class: rasp-sp}, name: return_air_static_pressure_setpoint, writable: true}
+        - {match: {class: sf-sp}, name: supply_fan_speed_percentage_setpoint, writable: true}
+        - {match: {class: rf-sp}, name: return_fan_speed_percentage_setpoint, writable: true}
+        - {match: {class: db-sp}, name: supply_air_deadband_temperature_setpoint, writable: true}
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", name: SASP SP, writable: true, attrs: {equipRef: AHU-1003001, class: sasp-sp}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", name: SAT SP, writable: true, attrs: {equipRef: AHU-1003001, class: sat-sp}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c3", name: RASP SP, writable: true, attrs: {equipRef: AHU-1003001, class: rasp-sp}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c4", name: SF SP, writable: true, attrs: {equipRef: AHU-1003001, class: sf-sp}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c5", name: RF SP, writable: true, attrs: {equipRef: AHU-1003001, class: rf-sp}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c6", name: DB SP, writable: true, attrs: {equipRef: AHU-1003001, class: db-sp}}
+    inbound:
+      topic: hv/bms/03/ahu-1003001/config
+      payload:
+        timestamp: "2026-06-22T14:00:00.023Z"
+        version: "1.5.2"
+        pointset:
+          sample_rate_sec: 600
+          points:
+            supply_air_static_pressure_setpoint: {value: 200}
+            supply_air_temperature_setpoint: {value: 20}
+            return_air_static_pressure_setpoint: {value: 120}
+            supply_fan_speed_percentage_setpoint: {value: 50}
+            return_fan_speed_percentage_setpoint: {value: 50}
+            supply_air_deadband_temperature_setpoint: {value: 2}
+    expect:
+      writes:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", device: ahu-1003001, value: 200}
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", device: ahu-1003001, value: 20}
+        - {uuid: "00000000-0000-4000-8000-0000000000c3", device: ahu-1003001, value: 120}
+        - {uuid: "00000000-0000-4000-8000-0000000000c4", device: ahu-1003001, value: 50}
+        - {uuid: "00000000-0000-4000-8000-0000000000c5", device: ahu-1003001, value: 50}
+        - {uuid: "00000000-0000-4000-8000-0000000000c6", device: ahu-1003001, value: 2}
+  - name: electracom-config-other-site
+    description: The same config on another site's topic (a shared or public broker) is not ours, even for a device we export.
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, site: hv, system: bms, floor: "3"}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {equipRef: AHU-1003001}}
+    inbound:
+      topic: elsewhere/bms/03/ahu-1003001/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {supply_air_temperature_setpoint: {value: 20}}}}
+    expect:
+      matched: []
+      writes: []
+  - name: electracom-config-unknown-device
+    description: Config for a device this integration does not export is ignored (no writes, no state for it).
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, site: hv, system: bms, floor: "3"}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {equipRef: AHU-1003001}}
+    inbound:
+      topic: hv/bms/03/restart_inverter/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {}}}
+    expect:
+      matched: []
+      writes: []
+      errors: [unknown device restart_inverter]
+  - name: electracom-pointset-no-site
+    description: No site on the asset row and none as a parameter (the default), so the site segment is dropped.
+    role: edge
+    route: pointset
+    context:
+      group: {device: ahu-1003001, asset: {system: bms, floor: "3"}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d1", externalName: supply_air_temperature_setpoint, value: 20}
+      now: 1786268321512
+    expect:
+      topic: bms/03/ahu-1003001/events/pointset
+  - name: electracom-config-no-site
+    description: Config reaches a device whose topic has no site segment (4 levels, as published).
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, system: bms, floor: "3"}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {equipRef: AHU-1003001}}
+    inbound:
+      topic: bms/03/ahu-1003001/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {supply_air_temperature_setpoint: {value: 20}}}}
+    expect:
+      writes: [{uuid: "00000000-0000-4000-8000-0000000000d2", device: ahu-1003001, value: 20}]
+  - name: electracom-config-no-site-no-floor
+    description: Config reaches a device whose topic has neither site nor floor (3 levels).
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, system: bms}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {equipRef: AHU-1003001}}
+    inbound:
+      topic: bms/ahu-1003001/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {supply_air_temperature_setpoint: {value: 21}}}}
+    expect:
+      writes: [{uuid: "00000000-0000-4000-8000-0000000000d2", device: ahu-1003001, value: 21}]
+  - name: electracom-config-wrong-depth
+    description: The device publishes with a site (5 levels); config on a shorter topic is not its topic and is ignored.
+    role: edge
+    route: config
+    mapping:
+      assets: [{device: ahu-1003001, match: {equipRef: AHU-1003001}, site: hv, system: bms, floor: "3"}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {equipRef: AHU-1003001}}
+    inbound:
+      topic: bms/03/ahu-1003001/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {supply_air_temperature_setpoint: {value: 20}}}}
+    expect:
+      matched: []
+      writes: []
+  - name: electracom-gateway-state
+    role: edge
+    route: gateway_state
+    params: {device_id: nf-gw-1, site: HV, publish_gateway_state: true}
+    context:
+      group: {key: fixture}
+      points: []
+      now: 1786129965637
+    expect:
+      topic: hv/nf-gw-1/state
+      payload: {timestamp: "2026-08-07T20:12:45.637+01:00", system: {last_config: "1970-01-01T00:00:00.000Z", operation: {operational: true}}}
+      valid: true
+  - name: electracom-system
+    role: edge
+    route: system
+    context:
+      group: {device: mts-1005001, asset: {site: hv, system: bms, floor: "03"}}
+      trigger: event
+      event: {logentries: [{message: applied config, category: system.config.apply, timestamp: "2026-08-07T19:12:45.637Z", level: 300}]}
+      now: 1786129965637
+    expect:
+      topic: hv/bms/03/mts-1005001/events/system
+      payload: {timestamp: "2026-08-07T20:12:45.637+01:00", logentries: [{level: 300}]}
+      valid: true
+  - name: electracom-state-device-info
+    description: No make/model/serial/firmware in the asset row, so state uses what the device reports (any point of the device, any layer); "N/A" counts as not reported.
+    role: edge
+    route: state
+    given:
+      config_apply: {devices: {mts-1005002: {last_config: "2026-06-25T11:59:39.175Z", points: null, statuses: {}}}}
+    context:
+      group:
+        device: mts-1005002
+        asset: {site: HV, system: bms, floor: "3"}
+      points:
+        - uuid: "00000000-0000-4000-8000-0000000000a6"
+          externalName: zone_air_temperature_sensor
+          value: 21
+          quality: 1
+          attrs: {"hpl:bacnet:1.device_prop_vendor_name": Senticon Ltd, "hpl:bacnet:1.device_prop_model_name": N/A, "hpl:bacnet:1.device_prop_firmware_revision": "2.1.0"}
+        - uuid: "00000000-0000-4000-8000-0000000000a7"
+          externalName: zone_air_co2_concentration_sensor
+          value: 600
+          quality: 1
+          attrs: {"hpl:bacnet:1.device_prop_serial_number": SN-77812}
+      now: 1786129965637
+    expect:
+      topic: hv/bms/03/mts-1005002/state
+      payload:
+        system:
+          serial_no: SN-77812
+          hardware: {make: Senticon Ltd, model: not-applicable}
+          software: {firmware: "2.1.0"}
+      valid: true
+  - name: electracom-state-device-info-off
+    description: With device_info_from_device off, only the asset row and default_text are used.
+    role: edge
+    route: state
+    params: {device_info_from_device: false}
+    context:
+      group:
+        device: mts-1005002
+        asset: {site: HV, system: bms, floor: "3"}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a6", externalName: zone_air_temperature_sensor, value: 21, quality: 1, attrs: {device_prop_vendor_name: Senticon Ltd}}
+      now: 1786129965637
+    expect:
+      payload: {system: {hardware: {make: not-applicable}}}
+  - name: electracom-topic-from-bms
+    description: No asset row; site and floor come from semantic tags, the system from the Niagara component path.
+    role: edge
+    route: pointset
+    params: {site_path: "tag:siteRef", floor_path: "tag:floorRef", system_path: "~parent/~parent/~parent/displayName"}
+    context:
+      group: {device: ahu-31}
+      points:
+        - uuid: "00000000-0000-4000-8000-0000000000a8"
+          externalName: supply_air_temperature_sensor
+          value: 13.4
+          attrs: {"model.siteRef": HV, "model.floorRef": "3", "hpl:fox:1.path": /Drivers/BMS/AHU$2d31/points/SAT}
+      now: 1786268321512
+    expect:
+      topic: hv/bms/03/ahu-31/events/pointset
+      valid: true
+  - name: electracom-device-from-bms
+    description: device_path names the device after the point's parent; config writes to that device resolve.
+    role: edge
+    route: config
+    params: {device_path: "~parent/~parent/displayName", site: hv}
+    mapping:
+      assets: [{device: AHU-31, floor: "3"}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a9", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {path: /Drivers/BacnetNetwork/AHU-31/points/SAT_SP}}
+    inbound:
+      topic: hv/bms/03/AHU-31/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {points: {supply_air_temperature_setpoint: {value: 20}}}}
+    expect:
+      writes: [{uuid: "00000000-0000-4000-8000-0000000000a9", device: AHU-31, value: 20}]
+  - name: electracom-payload-types-pointset
+    description: The asset row lists its payload types (MQTT Mapping CSV); pointset is one of them, so it is published.
+    role: edge
+    route: pointset
+    context:
+      group: {device: mts-1005003, asset: {site: hv, system: bms, floor: "03", payloadTypes: [events/pointset, state]}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: zone_air_temperature_sensor, value: 21}
+      now: 1786268321512
+    expect:
+      topic: hv/bms/03/mts-1005003/events/pointset
+      count: 1
+  - name: electracom-payload-types-no-metadata
+    description: metadata is not in the asset's payload types, so nothing is published for it.
+    role: edge
+    route: metadata
+    context:
+      group: {device: mts-1005003, asset: {site: hv, system: bms, floor: "03", payloadTypes: "events/pointset, state"}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: zone_air_temperature_sensor, value: 21, units: DEGREES_CELSIUS}
+      now: 1786268321512
+    expect:
+      count: 0
+  - name: electracom-payload-types-config-refused
+    description: config is not in the asset's payload types, so broker config for that device is refused (no writes, no rate change).
+    role: edge
+    route: config
+    params: {device_path: "~parent/~parent/displayName"}
+    mapping:
+      assets: [{device: AHU-32, site: hv, floor: "3", payloadTypes: [pointset, state, metadata]}]
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b2", name: SAT SP, externalName: supply_air_temperature_setpoint, writable: true, attrs: {path: /Drivers/BacnetNetwork/AHU-32/points/SAT_SP}}
+    inbound:
+      topic: hv/bms/03/AHU-32/config
+      payload: {timestamp: "2026-06-22T14:00:00.023Z", version: "1.5.2", pointset: {sample_rate_sec: 60, points: {supply_air_temperature_setpoint: {value: 20}}}}
+    expect:
+      writes: []
+      errors: [config is not in the payload types of asset AHU-32]
+  - name: electracom-template-from-mapping
+    description: A templates-tab row (MQTT Mapping CSV) replaces the pointset topic and payload for this integration.
+    role: edge
+    route: pointset
+    mapping:
+      templates:
+        - messageType: events/pointset
+          topic: "{{ $etopic('telemetry') }}"
+          payload: '{"ts": "{{ $lts(now) }}", "device": "{{ group.device }}", "values": {"$eachMap": "{{ points }}", "$as": "p", "$key": "{{ p.externalName }}", "$value": "{{ p.value }}"}}'
+    context:
+      group: {device: mts-1005001, asset: {site: hv, system: bms, floor: "03"}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b3", externalName: zone_air_temperature_sensor, value: 21.5}
+      now: 1786268321512
+    expect:
+      topic: hv/bms/03/mts-1005001/telemetry
+      payload: {ts: "2026-08-09T10:38:41.512+01:00", device: mts-1005001, values: {zone_air_temperature_sensor: 21.5}}
+      exact: true
+  - name: electracom-pointset-float32
+    description: present_value drops float32 noise (NF stores BACnet REALs as float32); decimals rounds instead.
+    role: edge
+    route: pointset
+    context:
+      group: {device: mts-1005001, asset: {site: hv, system: bms, floor: "03"}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000e1", externalName: zone_air_temperature_sensor, value: 73.27999877929688}
+        - {uuid: "00000000-0000-4000-8000-0000000000e2", externalName: zone_air_co2_concentration_sensor, value: 612}
+      now: 1786268321512
+    expect:
+      payload: {points: {zone_air_temperature_sensor: {present_value: 73.28}, zone_air_co2_concentration_sensor: {present_value: 612}}}
+  - name: electracom-pointset-decimals
+    role: edge
+    route: pointset
+    params: {decimals: 1}
+    context:
+      group: {device: mts-1005001, asset: {site: hv, system: bms, floor: "03"}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000e1", externalName: zone_air_temperature_sensor, value: 73.27999877929688}
+      now: 1786268321512
+    expect:
+      payload: {points: {zone_air_temperature_sensor: {present_value: 73.3}}}
+  - name: electracom-gateway-state-off
+    description: The gateway state is not part of the Electracom spec; it is off unless publish_gateway_state is on.
+    role: edge
+    route: gateway_state
+    params: {device_id: nf-gw-1, site: HV}
+    context:
+      group: {key: fixture}
+      points: []
+      now: 1786129965637
+    expect:
+      count: 0

@@ -1,0 +1,2032 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://normal.dev/schemas/nf-mqtt-bridge/protocol.schema.json",
+  "title": "NF MQTT protocol definition (nf.mqtt/v1)",
+  "description": "A protocol definition describes how to exchange data over MQTT: topics, codecs, payload shapes and stateful behaviors. Normative spec: docs/protocol-format.md. Definitions that use `extends` are validated after the base has been merged in (§9).",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "roles"
+  ],
+  "properties": {
+    "apiVersion": {
+      "description": "Format version. Must be exactly `nf.mqtt/v1`.",
+      "const": "nf.mqtt/v1"
+    },
+    "kind": {
+      "description": "Document kind. Must be exactly `ProtocolDefinition`.",
+      "const": "ProtocolDefinition"
+    },
+    "metadata": {
+      "$ref": "#/$defs/metadata"
+    },
+    "extends": {
+      "description": "Id of another definition to deep-merge this one over (§9). Optionally `id@range` to pin a semver range. `metadata` is never inherited. Cycles are an error.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z0-9][a-z0-9-]*(@[^\\s]+)?$"
+    },
+    "parameters": {
+      "description": "User inputs rendered as form fields; templates read them as `params.<name>` (§2). Merged by `name` under `extends`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/parameter"
+      }
+    },
+    "connection": {
+      "$ref": "#/$defs/connection"
+    },
+    "codecs": {
+      "description": "Named codecs (§4). Routes refer to a codec by key. A route without `codec` uses the only codec when exactly one is defined, or an implicit `{type: json}` when none is.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/codec"
+      }
+    },
+    "functions": {
+      "description": "Definition macros (§5.4), called from any template as `$<name>(...)`. The body is raw JSONata, evaluated with the parameters bound both as `$param` and as plain names, plus the full route context.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/function"
+      }
+    },
+    "writePolicy": {
+      "$ref": "#/$defs/writePolicy",
+      "description": "Default write policy for this protocol (§8). Integration-level and per-point (`map.writePolicy`) policies merge over it key by key."
+    },
+    "roles": {
+      "description": "Role implementations. At least one of `host` (ingest) and `edge` (export). An integration picks exactly one role.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/hostRole"
+        },
+        "edge": {
+          "$ref": "#/$defs/edgeRole"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "validation": {
+      "description": "Validation rules run on every rendered outbound payload in preview, fixtures and optionally at runtime (§10).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/validationRule"
+      }
+    },
+    "fixtures": {
+      "description": "Executable examples (§11). Every bundled protocol must have fixtures covering every route. Merged by `name` under `extends`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/fixture"
+      }
+    }
+  },
+  "patternProperties": {
+    "^x-": {
+      "description": "Vendor extension; ignored by the engine."
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "template": {
+      "description": "Template string (§5.1). `{{ expr }}` interpolates a JSONata expression; a string that is exactly one `{{ … }}` yields the typed result; a string without `{{` is a literal.",
+      "type": "string"
+    },
+    "expression": {
+      "description": "Expression (§5.1): a string that is exactly one `{{ <JSONata> }}`. Raw JSONata without braces is not accepted.",
+      "type": "string",
+      "pattern": "^\\s*\\{\\{[\\s\\S]*\\}\\}\\s*$"
+    },
+    "payloadTemplate": {
+      "description": "Structured payload template (§5.2): any JSON value, rendered recursively. Strings follow §5.1; directives `$each`/`$as`/`$value`, `$eachMap`/`$key`/`$value`, `$if`, `$omit`, `$delete`, `$merge` and `$expr` are supported."
+    },
+    "templateOrBool": {
+      "description": "Boolean literal or a template that evaluates to one.",
+      "type": [
+        "boolean",
+        "string"
+      ]
+    },
+    "templateOrInt": {
+      "description": "Integer literal or a template that evaluates to one.",
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "duration": {
+      "description": "Duration: a string such as `500ms`, `30s`, `5m`, `1h`, `1d`, or a number of seconds. Templates receive durations as milliseconds.",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+)?(ms|s|m|h|d)$"
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        }
+      ]
+    },
+    "qos": {
+      "description": "MQTT QoS level.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2
+      ]
+    },
+    "routeName": {
+      "description": "Route name; unique within its list. Letters, digits, `_` and `-`.",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+    },
+    "codecRef": {
+      "description": "Key of an entry in the definition `codecs:` block.",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$"
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Identity and description of the definition. Never inherited through `extends`.",
+      "properties": {
+        "id": {
+          "description": "Registry id, unique among loaded definitions. Lowercase letters, digits and `-`.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "maxLength": 64
+        },
+        "name": {
+          "description": "Human-readable name shown in the UI.",
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "description": "Semantic version of this definition (e.g. `1.0.0`). Integrations pin a range such as `^1`.",
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+        },
+        "description": {
+          "description": "Longer description (Markdown allowed).",
+          "type": "string"
+        },
+        "homepage": {
+          "description": "Link to the protocol specification or documentation.",
+          "type": "string",
+          "format": "uri"
+        },
+        "tags": {
+          "description": "Free-form tags for search and filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "author": {
+          "description": "Author or maintainer.",
+          "type": "string"
+        },
+        "license": {
+          "description": "License identifier for this definition.",
+          "type": "string"
+        },
+        "extends": {
+          "description": "Written by the loader: the resolved `extends` chain, nearest base first. Do not set by hand.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "version"
+      ]
+    },
+    "parameter": {
+      "type": "object",
+      "description": "A user input (§2). Templates read the value as `params.<name>`, with `default` applied.",
+      "properties": {
+        "name": {
+          "description": "Parameter name, used as `params.<name>`. Merge key under `extends`.",
+          "type": "string",
+          "pattern": "^[a-z_][a-z0-9_]*$"
+        },
+        "type": {
+          "description": "Value type. `duration` values reach templates as milliseconds; `enum` takes its choices from `enum`; `json` is any JSON value.",
+          "enum": [
+            "string",
+            "integer",
+            "number",
+            "boolean",
+            "duration",
+            "enum",
+            "string[]",
+            "json"
+          ]
+        },
+        "label": {
+          "description": "Form field label.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Help text shown under the form field.",
+          "type": "string"
+        },
+        "default": {
+          "description": "Default value, used when the integration does not set one. Must match `type`."
+        },
+        "required": {
+          "description": "Whether the integration must supply a value (or a default exists).",
+          "type": "boolean"
+        },
+        "enum": {
+          "description": "Allowed values, for `type: enum` (or to restrict a string).",
+          "type": "array",
+          "minItems": 1
+        },
+        "pattern": {
+          "description": "Regular expression a `string` value must match.",
+          "type": "string",
+          "format": "regex"
+        },
+        "minimum": {
+          "description": "Minimum for `integer`/`number` (or seconds for `duration`).",
+          "type": "number"
+        },
+        "maximum": {
+          "description": "Maximum for `integer`/`number` (or seconds for `duration`).",
+          "type": "number"
+        },
+        "roles": {
+          "description": "Roles this parameter applies to. Default: all roles.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "host",
+              "edge"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "advanced": {
+          "description": "Hide behind \"advanced\" in the UI.",
+          "type": "boolean"
+        },
+        "secret": {
+          "description": "Mask the value in the UI and never export it.",
+          "type": "boolean"
+        },
+        "$remove": {
+          "description": "`extends` directive: remove the inherited parameter with this name.",
+          "type": "boolean"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "enum"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "enum"
+            ]
+          }
+        }
+      ]
+    },
+    "connection": {
+      "type": "object",
+      "description": "Constraints checked against the integration connection profile (§3). The engine refuses to start an integration that violates them.",
+      "properties": {
+        "protocolVersions": {
+          "description": "Allowed MQTT protocol versions. Omit for any.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "3.1",
+              "3.1.1",
+              "5"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "minQos": {
+          "$ref": "#/$defs/qos",
+          "description": "Lowest QoS a route or profile may use."
+        },
+        "maxQos": {
+          "$ref": "#/$defs/qos",
+          "description": "Highest QoS a route or profile may use."
+        },
+        "retain": {
+          "description": "Whether retained publishes are allowed by the remote side.",
+          "enum": [
+            "allowed",
+            "forbidden"
+          ]
+        },
+        "providers": {
+          "description": "Connection providers this protocol supports. Omit for any.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "generic",
+              "aws-iot",
+              "azure-iot-hub",
+              "azure-event-grid",
+              "clearblade",
+              "hivemq",
+              "emqx"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "codec": {
+      "type": "object",
+      "description": "A codec (§4): turns MQTT payload bytes into a canonical message tree and back.",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "description": "Codec type. `json`: JSON document. `text`: the tree is a string. `raw`: the tree is `{base64}`. `sparkplug_b`: Sparkplug B protobuf (canonical tree in §4).",
+          "enum": [
+            "json",
+            "text",
+            "raw",
+            "sparkplug_b"
+          ]
+        },
+        "numbers": {
+          "description": "json: number policy. `native` = JS doubles; `safe` = integers beyond 2^53 decode to decimal strings and BigInts encode as bare numbers. May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "enum": [
+                "native",
+                "safe"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "nan": {
+          "description": "json: NaN/±Infinity handling. `drop` removes the key or element, `null` writes null, `error` fails the message. May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "enum": [
+                "drop",
+                "null",
+                "error"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "pretty": {
+          "description": "json: indent output by this many spaces (default compact). May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "encoding": {
+          "description": "json/text: character encoding of the payload bytes. May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "enum": [
+                "utf8",
+                "utf-8",
+                "latin1",
+                "ascii",
+                "utf16le",
+                "ucs2",
+                "base64",
+                "hex"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "compression": {
+          "description": "sparkplug_b: `none`, `gzip` (whole payload), or `auto` (decode only: gunzip when the gzip magic is present). May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "gzip",
+                "auto"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "format": {
+          "description": "sparkplug_b: wire form. `protobuf` (default) or `json` (protojson, as NF legacy SPARKPLUG_PAYLOAD_FORMAT=json). May also be a `{{ }}` expression over `params`/`integration` (rendered at integration start).",
+          "anyOf": [
+            {
+              "enum": [
+                "protobuf",
+                "json"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "json"
+              }
+            }
+          },
+          "then": {
+            "propertyNames": {
+              "not": {
+                "enum": [
+                  "compression",
+                  "format"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "propertyNames": {
+              "not": {
+                "enum": [
+                  "numbers",
+                  "nan",
+                  "pretty",
+                  "compression",
+                  "format"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "raw"
+              }
+            }
+          },
+          "then": {
+            "propertyNames": {
+              "not": {
+                "enum": [
+                  "numbers",
+                  "nan",
+                  "pretty",
+                  "encoding",
+                  "compression",
+                  "format"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "sparkplug_b"
+              }
+            }
+          },
+          "then": {
+            "propertyNames": {
+              "not": {
+                "enum": [
+                  "numbers",
+                  "nan",
+                  "pretty",
+                  "encoding"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "function": {
+      "type": "object",
+      "description": "A definition macro (§5.4).",
+      "properties": {
+        "params": {
+          "description": "Parameter names, bound as `$name` and `name` inside the body.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "uniqueItems": true
+        },
+        "body": {
+          "description": "Raw JSONata body (no `{{ }}`).",
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "description": "What the macro does.",
+          "type": "string"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "body"
+      ]
+    },
+    "behaviors": {
+      "description": "Stateful behaviors for this role, keyed by behavior name (docs/behaviors.md), run in the order given. The value is the behavior options (`{}` or `true` for defaults). Each behavior validates its options against its own optionsSchema at load time.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": [
+          "object",
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "subscription": {
+      "type": "object",
+      "description": "An explicit MQTT subscription.",
+      "properties": {
+        "topic": {
+          "$ref": "#/$defs/template",
+          "description": "MQTT topic filter; may contain `{{ }}` (rendered from params once at start) and the `+`/`#` wildcards."
+        },
+        "qos": {
+          "$ref": "#/$defs/qos",
+          "description": "Subscription QoS."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "topic"
+      ]
+    },
+    "subscribeList": {
+      "description": "Explicit subscriptions: topic filter strings or `{topic, qos}` objects.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/template",
+          "description": "A single topic filter."
+        },
+        {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/template",
+                "description": "Topic filter."
+              },
+              {
+                "$ref": "#/$defs/subscription"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "inboundKind": {
+      "description": "What an inbound message carries. `data`/`metadata`: point values / attributes; `death`: marks matched points stale; `command`/`event`: emit a behavior event; `write`: becomes NF writes (edge); `config`: configuration document (edge); `ack`: write confirmation (host); `ignore`: consume and do nothing.",
+      "enum": [
+        "data",
+        "metadata",
+        "death",
+        "command",
+        "write",
+        "config",
+        "ack",
+        "event",
+        "ignore"
+      ]
+    },
+    "foreach": {
+      "type": "object",
+      "description": "Iterate the route body. An array gives one iteration per element; an object with `as: [k, v]` gives one per entry.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/expression",
+          "description": "Expression for the collection to iterate, e.g. `{{ msg.metrics }}`."
+        },
+        "as": {
+          "description": "Name bound to the current item (default `item`), or `[keyName, valueName]` for object entries.",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
+        },
+        "where": {
+          "$ref": "#/$defs/expression",
+          "description": "Per-item filter; falsy items are skipped."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "pointMapping": {
+      "type": "object",
+      "description": "How an inbound item maps to an NF point (§6.2).",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/expression",
+          "description": "Identity key expression; hashed into the point uuid through `identity.uuid`. Must be stable."
+        },
+        "name": {
+          "$ref": "#/$defs/template",
+          "description": "Point name."
+        },
+        "parent": {
+          "$ref": "#/$defs/template",
+          "description": "Display grouping (`parent_name`)."
+        },
+        "attrs": {
+          "description": "Point attributes. Values are templates and are stringified. The key `*` spreads an object of attributes. Keys may be templates.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "units": {
+          "$ref": "#/$defs/template",
+          "description": "NF units enum name, e.g. `{{ $unitsFrom(m.properties.engUnit, 'symbol') }}`."
+        },
+        "writable": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "Whether NF may write the point (writes publish through `roles.host.writes`)."
+        },
+        "enum": {
+          "description": "Enum labels (array) or a template producing them.",
+          "type": [
+            "array",
+            "string"
+          ]
+        },
+        "value": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Point value. `undefined` means metadata only (no data write)."
+        },
+        "timestamp": {
+          "description": "Value timestamp: epoch ms, ISO string, or a template producing one.",
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "quality": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "0/1 or an error string; bad quality becomes an NF error on the point."
+        },
+        "historical": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "Mark the value as historical (backfill; does not update the live value)."
+        },
+        "membership": {
+          "description": "`replace`: a full message prunes points not present in it (they are marked stale). `merge` (default): points are only added or updated. Either literal, or one `{{ }}` expression evaluating to one of them.",
+          "oneOf": [
+            {
+              "enum": [
+                "replace",
+                "merge"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "layer": {
+          "$ref": "#/$defs/template",
+          "description": "Override `identity.layer` for this route."
+        },
+        "hplDriver": {
+          "$ref": "#/$defs/template",
+          "description": "Override the layer driver for points created by this route."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "inboundWrite": {
+      "type": "object",
+      "description": "Edge role: how an inbound item becomes an NF write through the command service (§7.3).",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/template",
+          "description": "External name of the target point; resolved within `device`."
+        },
+        "device": {
+          "$ref": "#/$defs/template",
+          "description": "Device id the target belongs to (usually from topic captures)."
+        },
+        "point": {
+          "$ref": "#/$defs/template",
+          "description": "Alternatively, the NF point uuid to write directly."
+        },
+        "value": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Value to write. `undefined` skips this item."
+        },
+        "relinquish": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "True to release (clear) the write instead of writing."
+        },
+        "priority": {
+          "$ref": "#/$defs/templateOrInt",
+          "description": "Override the write policy priority for this write."
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Alias of `lifetime` (kept for compatibility); `lifetime` wins when both are set."
+        },
+        "lifetime": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Lifetime of this write: a number (ms), an ISO-8601 time (absolute expiry), or a duration string (`30m`). Overrides the write policy `lifetime`. E.g. UDMI `{{ msg.pointset.set_value_expiry }}`."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "event": {
+      "type": "object",
+      "description": "Emit an integration event (feeds behaviors and `event:<name>` routes).",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/template",
+          "description": "Event name."
+        },
+        "data": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Event payload."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "inboundRoute": {
+      "type": "object",
+      "description": "An inbound route (§6.1): matches received messages by topic pattern, decodes them and maps them to points, writes or events.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/routeName"
+        },
+        "description": {
+          "description": "What this route handles.",
+          "type": "string"
+        },
+        "topic": {
+          "description": "Inbound topic pattern (§5.5). Segments: literal, `{name}`, `{name:A|B}`, `{name?}` (trailing only), `{name...}` (last only), or `{{ expr }}` rendered from params at start. A leading `/` is an empty first level. A list of patterns acts as one: the first that matches wins, and each adds its own subscription filter (e.g. one pattern per topic depth when empty middle levels are dropped).",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "subscribe": {
+          "$ref": "#/$defs/subscribeList",
+          "description": "Explicit subscription filters for this route, instead of the filter derived from `topic`."
+        },
+        "qos": {
+          "$ref": "#/$defs/qos",
+          "description": "Subscription QoS for the derived filter."
+        },
+        "codec": {
+          "$ref": "#/$defs/codecRef"
+        },
+        "kind": {
+          "description": "Message kind, or a list of kinds.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/inboundKind"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/inboundKind"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          ]
+        },
+        "when": {
+          "$ref": "#/$defs/expression",
+          "description": "Filter: the route runs only when truthy."
+        },
+        "final": {
+          "description": "Stop evaluating later matching routes after this one runs.",
+          "type": "boolean"
+        },
+        "foreach": {
+          "$ref": "#/$defs/foreach"
+        },
+        "point": {
+          "$ref": "#/$defs/pointMapping"
+        },
+        "write": {
+          "$ref": "#/$defs/inboundWrite"
+        },
+        "event": {
+          "$ref": "#/$defs/event"
+        },
+        "capture": {
+          "description": "Per-device values to store (templates); behaviors and templates read them as `captured`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/payloadTemplate"
+          }
+        },
+        "$remove": {
+          "description": "`extends` directive: remove the inherited route with this name.",
+          "type": "boolean"
+        },
+        "fullDocument": {
+          "description": "Messages on this route are full desired-state documents: with `relinquish: onAbsent`, points the integration holds for the device but the message does not write are released (writeback).",
+          "type": "boolean"
+        },
+        "knownDevicesOnly": {
+          "description": "Edge: ignore messages whose `{device}` capture is not a device this integration exports (another site on a shared broker, a stranger on a public one). For a known device, `group` and `points` are set before `when` runs, so `when` can check the whole topic, e.g. `{{ topic = $etopic('config') }}`.",
+          "type": "boolean"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "topic",
+        "kind"
+      ]
+    },
+    "mqttProperties": {
+      "type": "object",
+      "description": "MQTT 5 publish properties. Values may be templates.",
+      "properties": {
+        "contentType": {
+          "$ref": "#/$defs/template",
+          "description": "Content type, e.g. `application/json`."
+        },
+        "responseTopic": {
+          "$ref": "#/$defs/template",
+          "description": "Response topic."
+        },
+        "correlationData": {
+          "$ref": "#/$defs/template",
+          "description": "Correlation data (string)."
+        },
+        "messageExpiryInterval": {
+          "$ref": "#/$defs/templateOrInt",
+          "description": "Message expiry interval in seconds."
+        },
+        "payloadFormatIndicator": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "True when the payload is UTF-8 text."
+        },
+        "userProperties": {
+          "description": "User properties; values are templates.",
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          }
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "confirm": {
+      "type": "object",
+      "description": "How a host-role write is confirmed.",
+      "properties": {
+        "mode": {
+          "description": "`none`, `echo` (a later inbound value equals the written value) or `ack_field` (fed by `kind: ack` routes).",
+          "enum": [
+            "none",
+            "echo",
+            "ack_field"
+          ]
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "description": "How long to wait for confirmation before reporting a failure."
+        },
+        "field": {
+          "$ref": "#/$defs/template",
+          "description": "ack_field: expression for the acknowledged value or status."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "outboundWrite": {
+      "type": "object",
+      "description": "Host role: NF writes to ingested points published as commands (§6.3). Bindings: `writes`.",
+      "properties": {
+        "group": {
+          "$ref": "#/$defs/template",
+          "description": "Batch writes sharing this key into one message."
+        },
+        "when": {
+          "$ref": "#/$defs/expression",
+          "description": "Only publish when truthy."
+        },
+        "topic": {
+          "$ref": "#/$defs/template",
+          "description": "Publish topic. Must not contain `+` or `#` after rendering."
+        },
+        "codec": {
+          "$ref": "#/$defs/codecRef"
+        },
+        "qos": {
+          "$ref": "#/$defs/qos"
+        },
+        "retain": {
+          "description": "Publish retained.",
+          "type": "boolean"
+        },
+        "payload": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Payload template; `writes` holds `{point, value, priority, relinquish, command}` items."
+        },
+        "properties": {
+          "$ref": "#/$defs/mqttProperties"
+        },
+        "document": {
+          "description": "Instead of topic/payload: name of a `document` behavior doc to patch (e.g. UDMI `config`).",
+          "type": "string"
+        },
+        "patch": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Template patch applied to `document`; `$delete` removes a key."
+        },
+        "confirm": {
+          "$ref": "#/$defs/confirm"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "export": {
+      "type": "object",
+      "description": "Edge role: which NF points are exported and how they are named and grouped (§7).",
+      "properties": {
+        "select": {
+          "description": "Default NF point selection: an expression, or an NF structured query object. The integration may override it.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/expression",
+              "description": "Expression producing a query."
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "device": {
+          "$ref": "#/$defs/template",
+          "description": "Device id per point (`p` bound), e.g. `{{ $coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef')) }}`."
+        },
+        "name": {
+          "$ref": "#/$defs/template",
+          "description": "External point name per point (`p` bound)."
+        },
+        "group": {
+          "description": "How points are grouped into messages: `device`, `integration`, `point`, `site`, or an expression producing a group key.",
+          "anyOf": [
+            {
+              "enum": [
+                "device",
+                "integration",
+                "point",
+                "site"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "collisions": {
+          "description": "When two points produce the same external name: `withhold` both, add a `suffix`, or raise an `error`.",
+          "enum": [
+            "withhold",
+            "suffix",
+            "error"
+          ]
+        },
+        "pin": {
+          "description": "Freeze external names once assigned (pinned_names behavior), so NF renames do not change them.",
+          "type": "boolean"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "trigger": {
+      "description": "What fires an outbound route: `interval`, `cov`, `heartbeat`, `birth`, `death`, `connect`, or `event:<name>`.",
+      "anyOf": [
+        {
+          "enum": [
+            "interval",
+            "cov",
+            "heartbeat",
+            "birth",
+            "death",
+            "connect"
+          ]
+        },
+        {
+          "type": "string",
+          "pattern": "^event:[A-Za-z0-9_.:-]+$"
+        }
+      ]
+    },
+    "outboundRoute": {
+      "type": "object",
+      "description": "An outbound route (§7.1): renders and publishes a message for a group of points.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/routeName"
+        },
+        "description": {
+          "description": "What this route publishes.",
+          "type": "string"
+        },
+        "trigger": {
+          "description": "Trigger or list of triggers.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/trigger"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/trigger"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          ]
+        },
+        "group": {
+          "description": "Overrides `export.group` for this route.",
+          "anyOf": [
+            {
+              "enum": [
+                "device",
+                "integration",
+                "point",
+                "site"
+              ]
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "when": {
+          "$ref": "#/$defs/expression",
+          "description": "Only publish when truthy."
+        },
+        "topic": {
+          "$ref": "#/$defs/template",
+          "description": "Publish topic. Must not contain `+` or `#` after rendering."
+        },
+        "codec": {
+          "$ref": "#/$defs/codecRef"
+        },
+        "qos": {
+          "$ref": "#/$defs/qos"
+        },
+        "retain": {
+          "description": "Publish retained.",
+          "type": "boolean"
+        },
+        "payload": {
+          "$ref": "#/$defs/payloadTemplate",
+          "description": "Payload template (§5.2). Bindings: `points`, `group`, `trigger`, `partial`, `event` plus behavior variables."
+        },
+        "paging": {
+          "type": "object",
+          "description": "Split `points` across several messages.",
+          "properties": {
+            "maxItems": {
+              "description": "Maximum points per message.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "maxBytes": {
+              "description": "Maximum encoded payload size in bytes.",
+              "type": "integer",
+              "minimum": 64
+            }
+          },
+          "patternProperties": {
+            "^x-": {
+              "description": "Vendor extension; ignored by the engine."
+            }
+          },
+          "additionalProperties": false
+        },
+        "properties": {
+          "$ref": "#/$defs/mqttProperties"
+        },
+        "$remove": {
+          "description": "`extends` directive: remove the inherited route with this name.",
+          "type": "boolean"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "trigger",
+        "topic"
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "description": "Host role: where ingested points live and how their uuids are derived.",
+      "properties": {
+        "layer": {
+          "$ref": "#/$defs/template",
+          "description": "Layer created/used for ingested points, e.g. `hpl:sparkplug:{{ integration.id }}`. Informational: all ingested points live on the app layer \"mqtt\"; this value is recorded as the protocolLayer attribute."
+        },
+        "uuid": {
+          "type": "object",
+          "description": "Point uuid derivation from the route `point.key`.",
+          "properties": {
+            "namespace": {
+              "description": "Namespace UUID.",
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "key": {
+              "$ref": "#/$defs/template",
+              "description": "Name hashed into the uuid; defaults to the route `point.key`."
+            },
+            "algorithm": {
+              "description": "`md5` (UUID v3, matches existing NF services) or `sha1` (UUID v5).",
+              "enum": [
+                "md5",
+                "sha1"
+              ]
+            }
+          },
+          "patternProperties": {
+            "^x-": {
+              "description": "Vendor extension; ignored by the engine."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "namespace"
+          ]
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "hostRole": {
+      "type": "object",
+      "description": "Host role (§6): subscribe to remote devices, create and update NF points, publish NF writes as commands.",
+      "properties": {
+        "description": {
+          "description": "Notes about this role.",
+          "type": "string"
+        },
+        "behaviors": {
+          "$ref": "#/$defs/behaviors"
+        },
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "subscribe": {
+          "$ref": "#/$defs/subscribeList",
+          "description": "Explicit subscriptions for the role, in addition to (or instead of) the filters derived from inbound patterns."
+        },
+        "inbound": {
+          "description": "Inbound routes, evaluated in order. Merged by `name` under `extends`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inboundRoute"
+          }
+        },
+        "writes": {
+          "$ref": "#/$defs/outboundWrite"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "edgeRole": {
+      "type": "object",
+      "description": "Edge role (§7): publish selected NF points; inbound commands become NF writes.",
+      "properties": {
+        "description": {
+          "description": "Notes about this role.",
+          "type": "string"
+        },
+        "behaviors": {
+          "$ref": "#/$defs/behaviors"
+        },
+        "export": {
+          "$ref": "#/$defs/export"
+        },
+        "subscribe": {
+          "$ref": "#/$defs/subscribeList",
+          "description": "Explicit subscriptions for inbound routes."
+        },
+        "outbound": {
+          "description": "Outbound routes. Merged by `name` under `extends`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/outboundRoute"
+          }
+        },
+        "inbound": {
+          "description": "Inbound routes (commands, config, writes). Merged by `name` under `extends`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inboundRoute"
+          }
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "writePolicy": {
+      "type": "object",
+      "description": "Write policy (§8). All writes go through the NF command service.",
+      "properties": {
+        "enabled": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "Kill switch: false refuses every write; with writeback, held writes are released when the integration starts. May be a template on params, e.g. `{{ params.writeback_enabled = true }}`."
+        },
+        "allow": {
+          "$ref": "#/$defs/templateOrBool",
+          "description": "Per-point allow expression, e.g. `{{ p.writable }}`."
+        },
+        "priority": {
+          "description": "Command service system priority (1 = highest, 16 = lowest), or a template.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            {
+              "$ref": "#/$defs/template"
+            }
+          ]
+        },
+        "context": {
+          "description": "Scope of one command context: per `integration`, `device`, `point` or `message`.",
+          "enum": [
+            "integration",
+            "device",
+            "point",
+            "message"
+          ]
+        },
+        "contextName": {
+          "$ref": "#/$defs/template",
+          "description": "Command context name; existing commands with this name are adopted."
+        },
+        "lifetime": {
+          "description": "Command lifetime: `none` (no expiry), a duration, or a template giving ms or an ISO time.",
+          "anyOf": [
+            {
+              "const": "none"
+            },
+            {
+              "$ref": "#/$defs/duration"
+            },
+            {
+              "$ref": "#/$defs/expression"
+            }
+          ]
+        },
+        "extendOnWrite": {
+          "description": "Extend the command expiry on each write.",
+          "type": "boolean"
+        },
+        "onConflict": {
+          "description": "When a higher-priority command conflicts: `yield` (cancel_on_conflict) or `hold`.",
+          "enum": [
+            "yield",
+            "hold"
+          ]
+        },
+        "onLocalOverride": {
+          "description": "When another command writes the point: `yield` (clear ours), `hold`, or `reassert` after `reassertAfter`.",
+          "enum": [
+            "yield",
+            "hold",
+            "reassert"
+          ]
+        },
+        "reassertAfter": {
+          "$ref": "#/$defs/duration",
+          "description": "Delay before reasserting after a local override."
+        },
+        "overrideDetect": {
+          "description": "What counts as a local override: `command` (another NF command writes the point) and/or `value` (the point's value moves away from ours outside NF, e.g. a BMS front end or the controller itself). Default `[command]`.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "command",
+                  "value"
+                ]
+              },
+              "uniqueItems": true
+            },
+            {
+              "enum": [
+                "command",
+                "value"
+              ]
+            }
+          ]
+        },
+        "overrideAfter": {
+          "$ref": "#/$defs/duration",
+          "description": "With `overrideDetect: value`: how long the value must stay different from ours before it counts as a local override. Default 60s."
+        },
+        "overrideTolerance": {
+          "description": "With `overrideDetect: value`: absolute difference still treated as our value (numeric points). Default 0 (exact, with float rounding).",
+          "type": "number",
+          "minimum": 0
+        },
+        "onError": {
+          "description": "On a write error: `keep` the command or `cancel` it.",
+          "enum": [
+            "keep",
+            "cancel"
+          ]
+        },
+        "relinquish": {
+          "description": "When to release a write: `onNull` (null value), `onAbsent` (point missing from a full document), `never`; or a list.",
+          "oneOf": [
+            {
+              "enum": [
+                "onNull",
+                "onAbsent",
+                "never"
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "onNull",
+                  "onAbsent",
+                  "never"
+                ]
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          ]
+        },
+        "onDisconnect": {
+          "description": "On MQTT connection loss: `keep`, `release`, or `release_after:<duration>`.",
+          "anyOf": [
+            {
+              "enum": [
+                "keep",
+                "release"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^release_after:\\d+(\\.\\d+)?(ms|s|m|h|d)$"
+            }
+          ]
+        },
+        "dedupe": {
+          "description": "Skip writes whose value equals the last value written.",
+          "type": "boolean"
+        },
+        "confirm": {
+          "description": "How a write is confirmed: `none`, `command_reply`, `point_error_window:<duration>` or `echo:<duration>`.",
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "command_reply"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^(point_error_window|echo):\\d+(\\.\\d+)?(ms|s|m|h|d)$"
+            }
+          ]
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false
+    },
+    "jsonPath": {
+      "description": "JSONPath-lite: `$`, `.key`, `..key` (recursive), `[*]`, `.*`, `[n]`, `['key']`.",
+      "type": "string",
+      "pattern": "^\\$"
+    },
+    "validationRule": {
+      "type": "object",
+      "description": "A validation rule (§10). Issues carry the concrete JSON path of the offending value.",
+      "required": [
+        "rule"
+      ],
+      "properties": {
+        "rule": {
+          "description": "Rule type. `json_schema`: payload validates against a schema under protocols/schema/. `forbidden_chars`: values at `path` contain none of `chars`. `unique`: values at `path` are unique within `scope`. `numeric`: values are finite numbers. `enum`: values are in `values`. `timestamp`: values are timestamps in `format`. `max_bytes`: encoded size ≤ `value`. `expr`: custom expression, truthy = pass.",
+          "enum": [
+            "json_schema",
+            "forbidden_chars",
+            "unique",
+            "numeric",
+            "enum",
+            "timestamp",
+            "max_bytes",
+            "expr"
+          ]
+        },
+        "name": {
+          "description": "Optional rule name for messages.",
+          "type": "string"
+        },
+        "routes": {
+          "description": "Only apply to these outbound route names. Default: all.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/routeName"
+          },
+          "minItems": 1
+        },
+        "severity": {
+          "description": "`error` (default) fails validation; `warn` only reports.",
+          "enum": [
+            "error",
+            "warn"
+          ]
+        },
+        "message": {
+          "description": "Message reported when the rule fails.",
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/$defs/jsonPath",
+          "description": "Values to check (json_schema: the sub-document to validate; default the whole payload)."
+        },
+        "required": {
+          "description": "Fail when `path` matches nothing.",
+          "type": "boolean"
+        },
+        "schema": {
+          "description": "json_schema: schema file relative to protocols/schema/, e.g. `udmi/1.5.2/events_pointset.json`.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.\\-/]+\\.json(#.*)?$"
+        },
+        "chars": {
+          "description": "forbidden_chars: characters that may not appear.",
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "description": "forbidden_chars/unique: check the matched `values` (default) or the object `keys` at `path`.",
+          "enum": [
+            "values",
+            "keys"
+          ]
+        },
+        "scope": {
+          "description": "unique: `message`, `device` (across messages for a device) or `integration`.",
+          "enum": [
+            "message",
+            "device",
+            "integration"
+          ]
+        },
+        "values": {
+          "description": "enum: allowed values.",
+          "type": "array",
+          "minItems": 1
+        },
+        "format": {
+          "description": "timestamp: `iso_utc` (ISO-8601 ending in Z), `iso` (any offset), `epoch_ms` or `epoch_s`.",
+          "enum": [
+            "iso_utc",
+            "iso",
+            "epoch_ms",
+            "epoch_s"
+          ]
+        },
+        "digits": {
+          "description": "timestamp: allowed number(s) of fractional-second digits for ISO formats.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9
+              },
+              "minItems": 1
+            }
+          ]
+        },
+        "value": {
+          "description": "max_bytes: maximum encoded payload size.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "expr": {
+          "$ref": "#/$defs/expression",
+          "description": "expr: expression evaluated with the route context plus `payload`; truthy = pass."
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "json_schema"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "schema"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "forbidden_chars"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path",
+              "chars"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "unique"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "numeric"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "enum"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path",
+              "values"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "timestamp"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "path",
+              "format"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "max_bytes"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "expr"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "expr"
+            ]
+          }
+        }
+      ]
+    },
+    "fixture": {
+      "type": "object",
+      "description": "An executable example (§11). Inbound fixtures give `inbound`; outbound fixtures give `context`.",
+      "properties": {
+        "name": {
+          "description": "Fixture name; merge key under `extends`.",
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "description": "What this fixture demonstrates.",
+          "type": "string"
+        },
+        "role": {
+          "description": "Role under test.",
+          "enum": [
+            "host",
+            "edge"
+          ]
+        },
+        "route": {
+          "description": "Route under test. Omit to run every matching route.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Parameter values for this fixture (defaults apply for the rest).",
+          "type": "object"
+        },
+        "given": {
+          "description": "Behavior state before the message, keyed by behavior name.",
+          "type": "object"
+        },
+        "inbound": {
+          "type": "object",
+          "description": "Inbound message to feed the router.",
+          "properties": {
+            "topic": {
+              "description": "Received topic.",
+              "type": "string"
+            },
+            "payload": {
+              "description": "Canonical tree, encoded with the route codec."
+            },
+            "payload_b64": {
+              "description": "Raw payload bytes, base64.",
+              "type": "string",
+              "contentEncoding": "base64"
+            },
+            "properties": {
+              "description": "MQTT 5 properties.",
+              "type": "object"
+            }
+          },
+          "patternProperties": {
+            "^x-": {
+              "description": "Vendor extension; ignored by the engine."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "topic"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "payload"
+              ]
+            },
+            {
+              "required": [
+                "payload_b64"
+              ]
+            }
+          ]
+        },
+        "context": {
+          "description": "Synthetic render context for outbound fixtures: `group`, `points` (PointView subsets), `now`, `trigger`, `event`, `writes`, behavior vars.",
+          "type": "object"
+        },
+        "expect": {
+          "description": "Expected results, subset-matched unless `exact: true`. Inbound: `points`, `writes`, `events`, `publishes`, `errors`, `matched`, `stale`. Outbound: `topic`, `payload`, `valid`, `issues`, `publishes`, `skip`.",
+          "type": "object",
+          "properties": {
+            "exact": {
+              "description": "Require an exact match instead of a subset match.",
+              "type": "boolean"
+            },
+            "points": {
+              "description": "Expected point upserts/values.",
+              "type": "array"
+            },
+            "writes": {
+              "description": "Expected NF writes.",
+              "type": "array"
+            },
+            "events": {
+              "description": "Expected behavior events.",
+              "type": "array"
+            },
+            "publishes": {
+              "description": "Expected publishes `{topic, payload, qos, retain}`.",
+              "type": "array"
+            },
+            "errors": {
+              "description": "Expected errors (message substrings or objects).",
+              "type": "array"
+            },
+            "topic": {
+              "description": "Expected publish topic.",
+              "type": "string"
+            },
+            "payload": {
+              "description": "Expected payload tree."
+            },
+            "valid": {
+              "description": "Whether the payload passes the validation rules.",
+              "type": "boolean"
+            },
+            "issues": {
+              "description": "Expected validation issues.",
+              "type": "array"
+            },
+            "skip": {
+              "description": "Expect the route not to publish.",
+              "type": "boolean"
+            },
+            "matched": {
+              "description": "Names of the inbound routes that matched; `[]` expects that nothing matched.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": true
+        },
+        "$remove": {
+          "description": "`extends` directive: remove the inherited fixture with this name.",
+          "type": "boolean"
+        },
+        "driverWrites": {
+          "type": "array",
+          "description": "Host-role fixtures: NF command-service writes delivered to the driver (each {point: {uuid, name, attrs}, value, priority?}). They run first; an `inbound` in the same fixture is fed afterwards (e.g. the device's echo or ack), then the clock is settled. Expectations go in expect.publishes / expect.errors.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "advance": {
+          "$ref": "#/$defs/duration",
+          "description": "Advance the fixture clock by this much after `driverWrites`/`inbound` (timers such as confirm timeouts fire)."
+        },
+        "mapping": {
+          "description": "Integration `mapping` for this fixture (`assets`, `pointTemplates`), joined onto `given.points`.",
+          "type": "object"
+        }
+      },
+      "patternProperties": {
+        "^x-": {
+          "description": "Vendor extension; ignored by the engine."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "role",
+        "expect"
+      ]
+    }
+  }
+}

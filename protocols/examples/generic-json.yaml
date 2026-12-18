@@ -1,0 +1,228 @@
+# Generic JSON: the simplest custom format, and a starting point for your own.
+#
+#  edge  one topic per point, {prefix}/{device}/{name}, payload
+#        {value, ts, units, quality}; commands on {prefix}/{device}/{name}/set
+#        (a bare JSON value or {"value": …}; null relinquishes).
+#  host  ingests arbitrary JSON telemetry. The topic pattern (a parameter)
+#        names the device and, optionally, the point; JSONata paths
+#        (parameters) pick the value, timestamp and units out of each message,
+#        or out of each element of an array (`points_path`). NF writes to the
+#        ingested points are published to <the point's topic>/set.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: generic-json
+  name: Generic JSON
+  version: 1.0.0
+  description: One topic per point with {value, ts, units, quality}; ingests arbitrary JSON by topic pattern and JSONata paths.
+  tags: [json, example]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix (edge)
+    default: nf
+    pattern: "^[^+#]+$"
+    required: true
+    roles: [edge]
+  - name: ts_format
+    type: enum
+    label: Timestamp format (edge)
+    enum: [iso, epoch_ms, epoch_s]
+    default: iso
+    roles: [edge]
+  - name: units_vocab
+    type: enum
+    label: Units vocabulary (edge)
+    enum: [symbol, udmi, dbo, bacnet]
+    default: symbol
+    roles: [edge]
+  - name: topic_pattern
+    type: string
+    label: Topic pattern (host)
+    description: "Inbound pattern; {device} is required, {point} optional (else point_path), e.g. sensors/{site}/{device}/{point} or plant/{device}/{rest...}."
+    default: "nf/{device}/{point}"
+    required: true
+    roles: [host]
+  - name: points_path
+    type: string
+    label: Points path (host)
+    description: "JSONata path to an array of point objects inside each message (empty = the message is one point)."
+    default: ""
+    roles: [host]
+  - name: point_path
+    type: string
+    label: Point name path (host)
+    description: JSONata path to the point name within a point object, used when the topic has no {point}.
+    default: name
+    roles: [host]
+  - name: value_path
+    type: string
+    label: Value path (host)
+    description: JSONata path to the value within a point object. A bare JSON scalar message is the value itself.
+    default: value
+    roles: [host]
+  - name: ts_path
+    type: string
+    label: Timestamp path (host)
+    description: JSONata path to the timestamp (ISO, epoch s or ms). Missing = time received.
+    default: ts
+    roles: [host]
+  - name: units_path
+    type: string
+    label: Units path (host)
+    description: JSONata path to the units string (any vocabulary $unitsFrom understands).
+    default: units
+    roles: [host]
+  - name: set_level
+    type: string
+    label: Command topic level
+    description: Last topic level of commands (<point topic>/<set_level>).
+    default: set
+    pattern: "^[^/+#]+$"
+
+codecs:
+  j: {type: json, nan: drop}
+
+functions:
+  pick:
+    params: [path, obj]
+    body: "path != '' and $type(obj) = 'object' ? $eval(path, obj)"
+  tsOut:
+    params: [ms]
+    body: "params.ts_format = 'epoch_ms' ? $epoch(ms) : (params.ts_format = 'epoch_s' ? $epoch(ms, 's') : $ts(ms))"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: 5m, cov: true}
+      writeback: {}
+    export:
+      device: "{{ $slug($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'nf')) }}"
+      name: "{{ $slug(p.name) }}"
+      group: point
+    outbound:
+      - name: value
+        trigger: [interval, cov]
+        topic: "{{ params.prefix }}/{{ group.device }}/{{ points[0].externalName }}"
+        codec: j
+        qos: 1
+        payload:
+          value: "{{ points[0].value }}"
+          ts: "{{ $tsOut(points[0].ts) }}"
+          units: "{{ $units(points[0].units, params.units_vocab) }}"
+          quality: "{{ points[0].quality }}"
+    inbound:
+      - name: set
+        topic: "{{ params.prefix }}/{device}/{name}/{{ params.set_level }}"
+        codec: j
+        kind: write
+        write:
+          target: "{{ t.name }}"
+          device: "{{ t.device }}"
+          value: "{{ $type(msg) = 'object' ? msg.value : msg }}"
+          relinquish: "{{ msg = null or ($type(msg) = 'object' and $exists(msg.value) and msg.value = null) }}"
+
+  host:
+    identity:
+      layer: "hpl:generic-json"
+      uuid: {namespace: "4b3c8a52-5d0e-4f7b-9a43-6a1f0f3c2e11", algorithm: sha1}
+    inbound:
+      - name: telemetry
+        topic: "{{ params.topic_pattern }}"
+        codec: j
+        kind: data
+        foreach:
+          path: "{{ params.points_path != '' ? $pick(params.points_path, msg) : [msg] }}"
+          as: it
+        point:
+          key: "{{ t.device & '/' & $coalesce(t.point, $string($pick(params.point_path, it))) }}"
+          name: "{{ t.device & '/' & $coalesce(t.point, $string($pick(params.point_path, it))) }}"
+          parent: "{{ t.device }}"
+          attrs: {device_id: "{{ t.device }}", point_name: "{{ $coalesce(t.point, $string($pick(params.point_path, it))) }}"}
+          units: "{{ $unitsFrom($pick(params.units_path, it)) }}"
+          writable: true
+          value: "{{ $type(it) = 'object' ? $pick(params.value_path, it) : it }}"
+          timestamp: "{{ $parseTime($pick(params.ts_path, it)) }}"
+    writes:
+      group: "{{ w.point.uuid }}"
+      topic: "{{ writes[0].point.attrs.topic & '/' & params.set_level }}"
+      codec: j
+      qos: 1
+      payload:
+        value: "{{ writes[0].relinquish ? null : writes[0].value }}"
+      confirm: {mode: none}
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: edge-value
+    role: edge
+    route: value
+    context:
+      group: {device: ahu-1}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e1", externalName: supply-air-temp, value: 13.4, ts: 1728400000000, units: DEGREES_CELSIUS, quality: 1}]
+    expect:
+      topic: nf/ahu-1/supply-air-temp
+      payload: {value: 13.4, ts: "2024-10-08T15:06:40.000Z", units: "°C", quality: 1}
+      exact: true
+      valid: true
+  - name: edge-value-epoch
+    role: edge
+    route: value
+    params: {ts_format: epoch_ms, prefix: site/a}
+    context:
+      group: {device: ahu-1}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e1", externalName: fan-status, value: true, ts: 1728400000000, quality: 0}]
+    expect:
+      topic: site/a/ahu-1/fan-status
+      payload: {value: true, ts: 1728400000000, quality: 0}
+  - name: edge-set
+    description: A command for an unknown point is reported (no points are loaded in fixtures).
+    role: edge
+    route: set
+    inbound:
+      topic: nf/ahu-1/supply-air-temp-sp/set
+      payload: {value: 21}
+    expect:
+      errors: ["unknown write target ahu-1/supply-air-temp-sp"]
+  - name: host-scalar
+    description: A bare JSON number on nf/{device}/{point}.
+    role: host
+    route: telemetry
+    inbound:
+      topic: nf/meter-7/kw
+      payload: 42.5
+    expect:
+      points: [{key: meter-7/kw, name: meter-7/kw, parent: meter-7, value: 42.5, attrs: {device_id: meter-7, point_name: kw}}]
+  - name: host-object
+    role: host
+    route: telemetry
+    inbound:
+      topic: nf/meter-7/kw
+      payload: {value: 42.5, ts: "2024-10-08T15:06:40Z", units: kW}
+    expect:
+      points: [{key: meter-7/kw, value: 42.5, ts: 1728400000000, units: KILOWATTS}]
+  - name: host-array-paths
+    description: Custom paths and a points array, topic without {point}.
+    role: host
+    route: telemetry
+    params: {topic_pattern: "plant/{device}/data", points_path: "readings", point_path: "id", value_path: "v", ts_path: "t", units_path: "u"}
+    inbound:
+      topic: plant/chiller-2/data
+      payload: {readings: [{id: chwst, v: 6.7, t: 1728400000, u: degC}, {id: chwrt, v: 12.1, t: 1728400000}]}
+    expect:
+      points:
+        - {key: chiller-2/chwst, value: 6.7, ts: 1728400000000, units: DEGREES_CELSIUS}
+        - {key: chiller-2/chwrt, value: 12.1, ts: 1728400000000}
+  - name: host-write
+    description: An NF write to an ingested point is published to its topic + /set.
+    role: host
+    driverWrites:
+      - point: {uuid: "00000000-0000-4000-8000-0000000000f1", attrs: {topic: nf/meter-7/kw-limit, device_id: meter-7, point_name: kw-limit}}
+        value: 80
+    expect:
+      errors: []
+      publishes: [{topic: nf/meter-7/kw-limit/set, payload: {value: 80}, qos: 1}]

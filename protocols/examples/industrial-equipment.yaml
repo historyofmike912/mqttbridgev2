@@ -1,0 +1,103 @@
+# Industrial Equipment metrics: a template for machines and production lines
+# (Sparkplug-like JSON, for consumers that do not speak Sparkplug B protobuf).
+#
+#  - One message per machine on {prefix}/{line}/{device}/data:
+#    {timestamp, machine, metrics: [{name, value, timestamp, quality: "GOOD"|"BAD"}]}.
+#  - Epoch-millisecond timestamps; each metric carries the time its value was observed.
+#  - Change of value with a deadband, a rate limit, and a heartbeat so no metric goes
+#    longer than `heartbeat` without being sent.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: industrial-equipment
+  name: Industrial Equipment metrics
+  version: 1.0.0
+  description: Per-machine metrics array {name, value, timestamp, quality} on {prefix}/{line}/{device}/data, with deadband and heartbeat.
+  tags: [template, json, industrial]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: factory
+    pattern: "^[^+#]+$"
+    required: true
+  - name: line
+    type: string
+    label: Line
+    description: Line level of the topic when the asset table has no `line`.
+    default: line-1
+    pattern: "^[^/+#]+$"
+  - name: deadband
+    type: number
+    label: Change threshold
+    description: A value must move at least this much to be sent on change.
+    default: 0
+    minimum: 0
+  - name: min_interval
+    type: duration
+    label: Min. time between change messages
+    default: 1s
+  - name: heartbeat
+    type: duration
+    label: Heartbeat
+    description: No metric goes longer than this without being sent.
+    default: 60s
+
+codecs:
+  j: {type: json, nan: drop}
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults:
+          cov: true
+          deadband: "{{ params.deadband }}"
+          min_interval: "{{ params.min_interval }}"
+          max_interval: "{{ params.heartbeat }}"
+          heartbeat_payload: due
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'machine'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), p.name) }}"
+      group: device
+    outbound:
+      - name: data
+        trigger: [cov, heartbeat]
+        topic: "{{ params.prefix }}/{{ $coalesce(group.asset.line, params.line) }}/{{ group.device }}/data"
+        codec: j
+        qos: 1
+        payload:
+          timestamp: "{{ $epoch(now) }}"
+          machine: "{{ $upper(group.device) }}"
+          metrics:
+            - $each: "{{ points }}"
+              $as: p
+              name: "{{ p.externalName }}"
+              value: "{{ p.value }}"
+              timestamp: "{{ $epoch(p.ts) }}"
+              quality: "{{ p.quality = 1 ? 'GOOD' : 'BAD' }}"
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: data
+    role: edge
+    route: data
+    context:
+      group: {device: press-3, asset: {line: line-a}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000f1", externalName: Hydraulic Pressure, value: 182.4, ts: 1728399999000, units: BARS, quality: 1}
+        - {uuid: "00000000-0000-4000-8000-0000000000f2", externalName: Running, value: true, ts: 1728399990000, quality: 0}
+      now: 1728400000000
+    expect:
+      topic: factory/line-a/press-3/data
+      payload:
+        timestamp: 1728400000000
+        machine: PRESS-3
+        metrics:
+          - {name: Hydraulic Pressure, value: 182.4, timestamp: 1728399999000, quality: GOOD}
+          - {name: Running, value: true, timestamp: 1728399990000, quality: BAD}
+      exact: true
+      valid: true

@@ -1,0 +1,1432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://normal.dev/schemas/nf-mqtt-bridge/connection-profile.json",
+  "title": "Connection profile",
+  "description": "Where and how nf-mqtt-bridge connects to an MQTT broker. Stored in local/connections/<id>.json. Secret values are referenced with {\"secretRef\": \"<path>\"} and live in local/secrets/<path>. UI hints: \"x-advanced\": true hides a field behind 'Advanced'; \"x-provider\" lists the providers a field applies to (absent = all providers). x-show-if keys are full dotted profile paths; multiple keys must all match (AND); an array value means any of. x-locks lists, per provider, the locks resolveConnection applies for the preset defaults (lib/connection/schema-locks.js; other authModes may add locks).",
+  "type": "object",
+  "required": [
+    "id",
+    "provider"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "secret": {
+      "title": "Secret",
+      "description": "A secret value. Either an inline string (not recommended: it is stored in the profile file) or a reference {\"secretRef\": \"<path>\"} to a file under local/secrets/.",
+      "oneOf": [
+        {
+          "type": "string",
+          "title": "Inline value",
+          "description": "The secret value itself."
+        },
+        {
+          "type": "object",
+          "title": "Secret reference",
+          "description": "Reference to local/secrets/<path>.",
+          "required": [
+            "secretRef"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "secretRef": {
+              "type": "string",
+              "title": "Secret path",
+              "description": "Path under local/secrets/, e.g. 'emqx-prod/password'. Must not contain '..'.",
+              "pattern": "^(?!.*\\.\\.)[A-Za-z0-9_./@-]+$",
+              "x-order": 10
+            }
+          }
+        }
+      ],
+      "x-secret": true
+    },
+    "jwt": {
+      "type": "object",
+      "title": "JWT signing",
+      "description": "Sign a JWT locally and send it as the MQTT password (or username). It is re-signed on every connect and refreshed before it expires.",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "title": "Algorithm",
+          "description": "JWS algorithm. ES256 and RS256 are the most widely supported.",
+          "enum": [
+            "RS256",
+            "RS384",
+            "RS512",
+            "PS256",
+            "ES256",
+            "ES384",
+            "ES512",
+            "HS256",
+            "HS384",
+            "HS512"
+          ],
+          "default": "RS256",
+          "x-order": 10
+        },
+        "privateKey": {
+          "$ref": "#/$defs/secret",
+          "title": "Signing key",
+          "description": "PEM private key (RS*/PS*/ES*) or shared secret (HS*).",
+          "x-order": 20,
+          "x-secret": true
+        },
+        "passphrase": {
+          "$ref": "#/$defs/secret",
+          "title": "Key passphrase",
+          "description": "Passphrase for an encrypted PEM private key.",
+          "x-advanced": true,
+          "x-order": 30,
+          "x-secret": true
+        },
+        "token": {
+          "$ref": "#/$defs/secret",
+          "title": "Pre-issued token",
+          "description": "Use this token as-is instead of signing one. Its exp claim is used to schedule a reconnect when the secret file is rotated.",
+          "x-advanced": true,
+          "x-order": 40,
+          "x-secret": true
+        },
+        "claims": {
+          "type": "object",
+          "title": "Claims",
+          "description": "Extra claims. Strings may use {{ now }}, {{ exp }} and {{ clientId }}. iat and exp are added automatically.",
+          "x-advanced": true,
+          "x-order": 50
+        },
+        "header": {
+          "type": "object",
+          "title": "Header fields",
+          "description": "Extra JWS header fields, e.g. {\"kid\": \"key-1\"}.",
+          "x-advanced": true,
+          "x-order": 60
+        },
+        "ttlSec": {
+          "type": "integer",
+          "title": "Lifetime (s)",
+          "description": "Token lifetime in seconds.",
+          "minimum": 60,
+          "maximum": 2592000,
+          "default": 3600,
+          "x-order": 70
+        },
+        "sendAs": {
+          "type": "string",
+          "title": "Send as",
+          "description": "Which CONNECT field carries the token.",
+          "enum": [
+            "password",
+            "username"
+          ],
+          "default": "password",
+          "x-advanced": true,
+          "x-order": 80
+        }
+      }
+    }
+  },
+  "properties": {
+    "id": {
+      "type": "string",
+      "title": "ID",
+      "description": "Profile identifier; also the file name. Letters, digits, '.', '_' and '-'.",
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "x-order": 10
+    },
+    "name": {
+      "type": "string",
+      "title": "Name",
+      "description": "Human-readable name shown in the UI.",
+      "x-order": 20
+    },
+    "description": {
+      "type": "string",
+      "title": "Description",
+      "description": "Free-text notes about this connection.",
+      "x-advanced": true,
+      "x-order": 30
+    },
+    "provider": {
+      "type": "string",
+      "title": "Provider",
+      "description": "Broker preset. A preset fills defaults, locks fields the provider does not allow and derives credentials.",
+      "enum": [
+        "generic",
+        "aws-iot",
+        "azure-iot-hub",
+        "azure-event-grid",
+        "clearblade",
+        "hivemq",
+        "emqx"
+      ],
+      "default": "generic",
+      "x-order": 40,
+      "x-enum-labels": {
+        "generic": "Generic MQTT broker",
+        "aws-iot": "AWS IoT Core",
+        "azure-iot-hub": "Azure IoT Hub",
+        "azure-event-grid": "Azure Event Grid (MQTT broker)",
+        "clearblade": "ClearBlade IoT Core",
+        "hivemq": "HiveMQ Cloud",
+        "emqx": "EMQX Cloud"
+      }
+    },
+    "protocolVersion": {
+      "type": "string",
+      "title": "MQTT version",
+      "description": "MQTT protocol version.",
+      "enum": [
+        "3.1.1",
+        "5"
+      ],
+      "default": "3.1.1",
+      "x-order": 50
+    },
+    "transport": {
+      "type": "string",
+      "title": "Transport",
+      "description": "tcp (plain, 1883), tls (8883), ws (WebSocket) or wss (WebSocket over TLS, 443).",
+      "enum": [
+        "tcp",
+        "tls",
+        "ws",
+        "wss"
+      ],
+      "default": "tls",
+      "x-order": 60
+    },
+    "host": {
+      "type": "string",
+      "title": "Host",
+      "description": "Broker host name or IP address. Some presets derive it (e.g. from an IoT Hub connection string).",
+      "x-provider": [
+        "generic",
+        "aws-iot",
+        "azure-event-grid",
+        "clearblade",
+        "hivemq",
+        "emqx"
+      ],
+      "x-order": 70
+    },
+    "port": {
+      "type": "integer",
+      "title": "Port",
+      "description": "Broker port. Defaults to the transport's standard port.",
+      "minimum": 1,
+      "maximum": 65535,
+      "x-order": 80
+    },
+    "path": {
+      "type": "string",
+      "title": "WebSocket path",
+      "description": "URL path for ws/wss transports, e.g. /mqtt.",
+      "default": "/mqtt",
+      "x-advanced": true,
+      "x-order": 90,
+      "x-show-if": {
+        "transport": [
+          "ws",
+          "wss"
+        ]
+      }
+    },
+    "servers": {
+      "type": "array",
+      "title": "Failover servers",
+      "description": "Additional brokers tried in turn when the primary is unreachable.",
+      "x-advanced": true,
+      "x-provider": [
+        "generic",
+        "hivemq",
+        "emqx"
+      ],
+      "items": {
+        "type": "object",
+        "title": "Server",
+        "description": "A failover broker.",
+        "required": [
+          "host"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "host": {
+            "type": "string",
+            "title": "Host",
+            "description": "Broker host.",
+            "x-order": 10
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "description": "Broker port.",
+            "minimum": 1,
+            "maximum": 65535,
+            "x-order": 20
+          }
+        }
+      },
+      "x-order": 100
+    },
+    "clientId": {
+      "type": "string",
+      "title": "Client ID",
+      "description": "MQTT client identifier. May contain {{ … }} placeholders, e.g. nf-{{ site.id }}. Some presets derive and lock it.",
+      "maxLength": 512,
+      "x-order": 110
+    },
+    "keepalive": {
+      "type": "integer",
+      "title": "Keep-alive (s)",
+      "description": "Seconds between PINGREQs when idle. 0 disables keep-alive.",
+      "minimum": 0,
+      "maximum": 65535,
+      "default": 60,
+      "x-order": 120
+    },
+    "connectTimeoutMs": {
+      "type": "integer",
+      "title": "Connect timeout (ms)",
+      "description": "How long to wait for CONNACK before giving up on an attempt.",
+      "minimum": 1000,
+      "maximum": 300000,
+      "default": 30000,
+      "x-advanced": true,
+      "x-order": 130
+    },
+    "clean": {
+      "type": "boolean",
+      "title": "Clean session",
+      "description": "Start with a clean session (MQTT 3.1.1) / clean start (MQTT 5). Set false to keep subscriptions and queued QoS 1 messages across reconnects.",
+      "default": true,
+      "x-order": 140
+    },
+    "sessionExpirySec": {
+      "type": "integer",
+      "title": "Session expiry (s)",
+      "description": "MQTT 5 session expiry interval. 0 ends the session on disconnect.",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "x-advanced": true,
+      "x-order": 150,
+      "x-show-if": {
+        "protocolVersion": "5"
+      }
+    },
+    "authMode": {
+      "type": "string",
+      "title": "Authentication",
+      "description": "How the client authenticates. 'password' = username/password, 'x509' = client certificate (mTLS), 'jwt' = signed JWT as the password, 'enhanced' = MQTT 5 enhanced authentication.",
+      "enum": [
+        "none",
+        "password",
+        "x509",
+        "jwt",
+        "enhanced"
+      ],
+      "x-provider": [
+        "generic",
+        "hivemq",
+        "emqx"
+      ],
+      "x-order": 160
+    },
+    "username": {
+      "type": "string",
+      "title": "Username",
+      "description": "MQTT username.",
+      "x-provider": [
+        "generic",
+        "hivemq",
+        "emqx",
+        "azure-event-grid",
+        "aws-iot"
+      ],
+      "x-order": 170
+    },
+    "password": {
+      "$ref": "#/$defs/secret",
+      "title": "Password",
+      "description": "MQTT password.",
+      "x-provider": [
+        "generic",
+        "hivemq",
+        "emqx",
+        "azure-event-grid",
+        "aws-iot"
+      ],
+      "x-order": 180,
+      "x-secret": true
+    },
+    "jwt": {
+      "$ref": "#/$defs/jwt",
+      "title": "JWT",
+      "description": "Sign a JWT and send it as the password (authMode 'jwt').",
+      "x-provider": [
+        "generic",
+        "emqx"
+      ],
+      "x-order": 190,
+      "x-show-if": {
+        "authMode": "jwt"
+      }
+    },
+    "enhancedAuth": {
+      "type": "object",
+      "title": "MQTT 5 enhanced authentication",
+      "description": "Authentication method and initial data sent in the CONNECT properties.",
+      "x-advanced": true,
+      "x-provider": [
+        "generic",
+        "emqx",
+        "hivemq"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "title": "Method",
+          "description": "Authentication method, e.g. SCRAM-SHA-256.",
+          "x-order": 10
+        },
+        "data": {
+          "$ref": "#/$defs/secret",
+          "title": "Data",
+          "description": "Initial authentication data (UTF-8 string).",
+          "x-order": 20,
+          "x-secret": true
+        }
+      },
+      "x-order": 200,
+      "x-show-if": {
+        "authMode": "enhanced",
+        "protocolVersion": "5"
+      }
+    },
+    "tls": {
+      "type": "object",
+      "title": "TLS",
+      "description": "TLS settings for tls and wss transports.",
+      "additionalProperties": false,
+      "properties": {
+        "ca": {
+          "$ref": "#/$defs/secret",
+          "title": "CA certificate(s)",
+          "description": "PEM CA bundle used to verify the broker. Empty = the system trust store.",
+          "x-order": 10,
+          "x-secret": true
+        },
+        "cert": {
+          "$ref": "#/$defs/secret",
+          "title": "Client certificate",
+          "description": "PEM client certificate (chain) for mutual TLS / x509 authentication.",
+          "x-order": 20,
+          "x-secret": true
+        },
+        "key": {
+          "$ref": "#/$defs/secret",
+          "title": "Client key",
+          "description": "PEM private key for the client certificate.",
+          "x-order": 30,
+          "x-secret": true
+        },
+        "passphrase": {
+          "$ref": "#/$defs/secret",
+          "title": "Key passphrase",
+          "description": "Passphrase for an encrypted client key or PFX.",
+          "x-advanced": true,
+          "x-order": 40,
+          "x-secret": true
+        },
+        "pfx": {
+          "$ref": "#/$defs/secret",
+          "title": "PFX / PKCS#12",
+          "description": "Base64-encoded PKCS#12 bundle, as an alternative to cert + key.",
+          "x-advanced": true,
+          "x-order": 50,
+          "x-secret": true
+        },
+        "servername": {
+          "type": "string",
+          "title": "SNI server name",
+          "description": "Server name for SNI and certificate verification, when it differs from the host.",
+          "x-advanced": true,
+          "x-order": 60
+        },
+        "alpn": {
+          "type": "array",
+          "title": "ALPN protocols",
+          "description": "ALPN protocol names offered in the TLS handshake.",
+          "items": {
+            "type": "string"
+          },
+          "x-advanced": true,
+          "x-order": 70
+        },
+        "minVersion": {
+          "type": "string",
+          "title": "Minimum TLS version",
+          "description": "Oldest TLS version accepted.",
+          "enum": [
+            "TLSv1.2",
+            "TLSv1.3"
+          ],
+          "default": "TLSv1.2",
+          "x-advanced": true,
+          "x-order": 80
+        },
+        "insecureSkipVerify": {
+          "type": "boolean",
+          "title": "Skip certificate verification",
+          "description": "Accept any broker certificate. Insecure: use only for testing.",
+          "default": false,
+          "x-advanced": true,
+          "x-order": 90
+        }
+      },
+      "x-order": 210,
+      "x-show-if": {
+        "transport": [
+          "tls",
+          "wss"
+        ]
+      }
+    },
+    "will": {
+      "type": "object",
+      "title": "Last Will and Testament",
+      "description": "Message the broker publishes if the connection is lost uncleanly. Protocol behaviors (e.g. Sparkplug) usually set this themselves.",
+      "x-advanced": true,
+      "required": [
+        "topic"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "topic": {
+          "type": "string",
+          "title": "Topic",
+          "description": "Will topic (logical topic; presets may map it).",
+          "x-order": 10
+        },
+        "payload": {
+          "type": "string",
+          "title": "Payload",
+          "description": "Will payload.",
+          "x-order": 20
+        },
+        "payloadEncoding": {
+          "type": "string",
+          "title": "Payload encoding",
+          "description": "How the payload string is encoded.",
+          "enum": [
+            "utf8",
+            "base64"
+          ],
+          "default": "utf8",
+          "x-order": 30
+        },
+        "qos": {
+          "type": "integer",
+          "title": "QoS",
+          "description": "Will QoS.",
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "default": 0,
+          "x-order": 40
+        },
+        "retain": {
+          "type": "boolean",
+          "title": "Retain",
+          "description": "Retain the will message.",
+          "default": false,
+          "x-order": 50
+        },
+        "delayIntervalSec": {
+          "type": "integer",
+          "title": "Will delay (s)",
+          "description": "MQTT 5 will delay interval.",
+          "minimum": 0,
+          "x-order": 60
+        }
+      },
+      "x-order": 220
+    },
+    "publish": {
+      "type": "object",
+      "title": "Publish defaults",
+      "description": "Defaults for outgoing messages and flow control.",
+      "additionalProperties": false,
+      "properties": {
+        "qos": {
+          "type": "integer",
+          "title": "Default QoS",
+          "description": "QoS used when a route does not set one.",
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "default": 1,
+          "x-order": 10
+        },
+        "retain": {
+          "type": "boolean",
+          "title": "Default retain",
+          "description": "Retain flag used when a route does not set one.",
+          "default": false,
+          "x-order": 20
+        },
+        "maxInflight": {
+          "type": "integer",
+          "title": "Max in-flight publishes",
+          "description": "Publishes awaiting acknowledgement at once; further publishes wait.",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 100,
+          "x-advanced": true,
+          "x-order": 30
+        },
+        "maxPayloadBytes": {
+          "type": "integer",
+          "title": "Max payload (bytes)",
+          "description": "Refuse payloads larger than this. Presets set the provider limit; a lower value here wins.",
+          "minimum": 1,
+          "x-advanced": true,
+          "x-order": 40
+        },
+        "messageExpiryIntervalSec": {
+          "type": "integer",
+          "title": "Message expiry (s)",
+          "description": "MQTT 5 message expiry interval added to every publish.",
+          "minimum": 0,
+          "x-advanced": true,
+          "x-order": 50
+        }
+      },
+      "x-order": 230
+    },
+    "properties": {
+      "type": "object",
+      "title": "MQTT 5 CONNECT properties",
+      "description": "Extra MQTT 5 CONNECT properties.",
+      "x-advanced": true,
+      "additionalProperties": false,
+      "properties": {
+        "receiveMaximum": {
+          "type": "integer",
+          "title": "Receive maximum",
+          "description": "Inbound QoS 1/2 messages in flight.",
+          "minimum": 1,
+          "maximum": 65535,
+          "x-order": 10
+        },
+        "maximumPacketSize": {
+          "type": "integer",
+          "title": "Maximum packet size",
+          "description": "Largest packet this client accepts.",
+          "minimum": 1,
+          "x-order": 20
+        },
+        "topicAliasMaximum": {
+          "type": "integer",
+          "title": "Topic alias maximum",
+          "description": "Topic aliases the broker may use towards us.",
+          "minimum": 0,
+          "maximum": 65535,
+          "x-order": 30
+        },
+        "requestResponseInformation": {
+          "type": "boolean",
+          "title": "Request response information",
+          "description": "Ask the broker for response information.",
+          "x-order": 40
+        },
+        "requestProblemInformation": {
+          "type": "boolean",
+          "title": "Request problem information",
+          "description": "Ask the broker for reason strings on failures.",
+          "x-order": 50
+        },
+        "userProperties": {
+          "type": "object",
+          "title": "User properties",
+          "description": "CONNECT user properties (string values).",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "x-order": 60
+        }
+      },
+      "x-order": 240,
+      "x-show-if": {
+        "protocolVersion": "5"
+      }
+    },
+    "reconnect": {
+      "type": "object",
+      "title": "Reconnect",
+      "description": "Exponential backoff with jitter, shared by network failures, authentication failures and credential refresh.",
+      "x-advanced": true,
+      "additionalProperties": false,
+      "properties": {
+        "initialDelayMs": {
+          "type": "integer",
+          "title": "Initial delay (ms)",
+          "description": "Delay before the first retry.",
+          "minimum": 0,
+          "default": 1000,
+          "x-order": 10
+        },
+        "maxDelayMs": {
+          "type": "integer",
+          "title": "Maximum delay (ms)",
+          "description": "Cap on the retry delay.",
+          "minimum": 0,
+          "default": 120000,
+          "x-order": 20
+        },
+        "multiplier": {
+          "type": "number",
+          "title": "Multiplier",
+          "description": "Factor applied to the delay after each failure.",
+          "minimum": 1,
+          "default": 2,
+          "x-order": 30
+        },
+        "jitter": {
+          "type": "number",
+          "title": "Jitter",
+          "description": "Random ± fraction applied to each delay (0–1).",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.2,
+          "x-order": 40
+        },
+        "authFailureDelayMs": {
+          "type": "integer",
+          "title": "Delay after auth failure (ms)",
+          "description": "Minimum delay after the broker rejects our credentials, so a bad password does not hammer the broker.",
+          "minimum": 0,
+          "default": 60000,
+          "x-order": 50
+        },
+        "refreshRatio": {
+          "type": "number",
+          "title": "Credential refresh point",
+          "description": "Fraction of a credential's lifetime after which it is proactively refreshed (the client reconnects with a new token).",
+          "exclusiveMinimum": 0,
+          "maximum": 0.99,
+          "default": 0.8,
+          "x-order": 60
+        }
+      },
+      "x-order": 250
+    },
+    "proxy": {
+      "type": "object",
+      "title": "Proxy",
+      "description": "Outbound proxy.",
+      "x-advanced": true,
+      "additionalProperties": false,
+      "properties": {
+        "socks": {
+          "type": "string",
+          "title": "SOCKS proxy URL",
+          "description": "socks5://host:port or socks4://host:port (tcp/tls transports).",
+          "x-order": 10
+        }
+      },
+      "x-order": 260
+    },
+    "aws": {
+      "type": "object",
+      "title": "AWS IoT Core",
+      "description": "AWS IoT Core settings.",
+      "x-provider": [
+        "aws-iot"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "title": "Device data endpoint",
+          "description": "Your account's ATS endpoint, e.g. abc123-ats.iot.us-east-1.amazonaws.com (aws iot describe-endpoint --endpoint-type iot:Data-ATS).",
+          "x-order": 10
+        },
+        "region": {
+          "type": "string",
+          "title": "Region",
+          "description": "AWS region. Inferred from the endpoint when empty.",
+          "x-order": 20,
+          "x-show-if": {
+            "aws.authMode": "sigv4-wss"
+          }
+        },
+        "authMode": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "x509-8883: device certificate on port 8883. x509-443-alpn: device certificate on 443 with ALPN x-amzn-mqtt-ca (for firewalls that only allow 443). custom-auth: custom authorizer on 443 with ALPN mqtt. sigv4-wss: IAM credentials over WebSocket.",
+          "enum": [
+            "x509-8883",
+            "x509-443-alpn",
+            "custom-auth",
+            "sigv4-wss"
+          ],
+          "default": "x509-8883",
+          "x-order": 30,
+          "x-enum-labels": {
+            "x509-8883": "Certificate (8883)",
+            "x509-443-alpn": "Certificate (443, ALPN)",
+            "custom-auth": "Custom authorizer",
+            "sigv4-wss": "IAM SigV4 (WebSocket)"
+          }
+        },
+        "customAuth": {
+          "type": "object",
+          "title": "Custom authorizer",
+          "description": "Custom authorizer parameters (authMode custom-auth).",
+          "additionalProperties": false,
+          "properties": {
+            "authorizerName": {
+              "type": "string",
+              "title": "Authorizer name",
+              "description": "Name of the custom authorizer. Empty = the account's default authorizer.",
+              "x-order": 10
+            },
+            "tokenKeyName": {
+              "type": "string",
+              "title": "Token key name",
+              "description": "Query parameter name the authorizer reads the token from.",
+              "x-order": 20
+            },
+            "token": {
+              "$ref": "#/$defs/secret",
+              "title": "Token",
+              "description": "Token value passed to the authorizer.",
+              "x-order": 30,
+              "x-secret": true
+            },
+            "signingKey": {
+              "$ref": "#/$defs/secret",
+              "title": "Token signing key",
+              "description": "PEM RSA private key used to sign the token when the authorizer has signing enabled.",
+              "x-order": 40,
+              "x-secret": true
+            },
+            "username": {
+              "type": "string",
+              "title": "Username",
+              "description": "Username passed to the authorizer (before the query string).",
+              "x-order": 50
+            },
+            "password": {
+              "$ref": "#/$defs/secret",
+              "title": "Password",
+              "description": "Password passed to the authorizer.",
+              "x-order": 60,
+              "x-secret": true
+            }
+          },
+          "x-order": 40,
+          "x-show-if": {
+            "aws.authMode": "custom-auth"
+          }
+        },
+        "sigv4": {
+          "type": "object",
+          "title": "IAM credentials",
+          "description": "IAM credentials for SigV4 WebSocket connections. Falls back to AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN.",
+          "additionalProperties": false,
+          "properties": {
+            "accessKeyId": {
+              "$ref": "#/$defs/secret",
+              "title": "Access key ID",
+              "description": "IAM access key ID.",
+              "x-order": 10,
+              "x-secret": true
+            },
+            "secretAccessKey": {
+              "$ref": "#/$defs/secret",
+              "title": "Secret access key",
+              "description": "IAM secret access key.",
+              "x-order": 20,
+              "x-secret": true
+            },
+            "sessionToken": {
+              "$ref": "#/$defs/secret",
+              "title": "Session token",
+              "description": "Session token for temporary credentials.",
+              "x-order": 30,
+              "x-secret": true
+            },
+            "expiration": {
+              "$ref": "#/$defs/secret",
+              "title": "Credential expiration",
+              "description": "ISO-8601 expiry of temporary credentials. The client reconnects with fresh credentials before then.",
+              "x-advanced": true,
+              "x-order": 40,
+              "x-secret": true
+            },
+            "refreshIntervalSec": {
+              "type": "integer",
+              "title": "Credential re-read interval (s)",
+              "description": "How often the credential secrets are re-read in the background, so rotated temporary credentials are picked up.",
+              "minimum": 30,
+              "default": 900,
+              "x-advanced": true,
+              "x-order": 50
+            },
+            "urlExpiresSec": {
+              "type": "integer",
+              "title": "Presigned URL lifetime (s)",
+              "description": "X-Amz-Expires of the presigned URL.",
+              "minimum": 1,
+              "maximum": 604800,
+              "default": 86400,
+              "x-advanced": true,
+              "x-order": 60
+            }
+          },
+          "x-order": 50,
+          "x-show-if": {
+            "aws.authMode": "sigv4-wss"
+          }
+        }
+      },
+      "x-order": 270
+    },
+    "azureIotHub": {
+      "type": "object",
+      "title": "Azure IoT Hub",
+      "description": "Azure IoT Hub device or module identity. Topics are fixed by IoT Hub: published messages go to devices/{id}/messages/events/ and the logical topic travels in a message property.",
+      "x-provider": [
+        "azure-iot-hub"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "connectionString": {
+          "$ref": "#/$defs/secret",
+          "title": "Connection string",
+          "description": "Device or module connection string (HostName=…;DeviceId=…;[ModuleId=…;]SharedAccessKey=…). Fields below override it.",
+          "x-order": 10,
+          "x-secret": true
+        },
+        "hostName": {
+          "type": "string",
+          "title": "IoT Hub host",
+          "description": "e.g. myhub.azure-devices.net.",
+          "x-order": 20
+        },
+        "deviceId": {
+          "type": "string",
+          "title": "Device ID",
+          "description": "Device identity.",
+          "x-order": 30
+        },
+        "moduleId": {
+          "type": "string",
+          "title": "Module ID",
+          "description": "Module identity (optional).",
+          "x-order": 40
+        },
+        "sharedAccessKey": {
+          "$ref": "#/$defs/secret",
+          "title": "Shared access key",
+          "description": "Base64 symmetric key of the device or module.",
+          "x-order": 50,
+          "x-secret": true,
+          "x-show-if": {
+            "azureIotHub.authMode": "sas"
+          }
+        },
+        "sharedAccessKeyName": {
+          "type": "string",
+          "title": "Shared access policy",
+          "description": "Policy name, for policy-scoped tokens only (adds skn).",
+          "x-advanced": true,
+          "x-order": 60,
+          "x-show-if": {
+            "azureIotHub.authMode": "sas"
+          }
+        },
+        "gatewayHostName": {
+          "type": "string",
+          "title": "Gateway host",
+          "description": "IoT Edge gateway to connect through. The hub host is still used in the username and token.",
+          "x-advanced": true,
+          "x-order": 70
+        },
+        "authMode": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "sas = shared access signature (generated and refreshed automatically); x509 = device certificate in tls.cert / tls.key.",
+          "enum": [
+            "sas",
+            "x509"
+          ],
+          "default": "sas",
+          "x-order": 80
+        },
+        "transport": {
+          "type": "string",
+          "title": "Transport",
+          "description": "mqtt = TLS on 8883; wss = WebSocket on 443 (/$iothub/websocket).",
+          "enum": [
+            "mqtt",
+            "wss"
+          ],
+          "default": "mqtt",
+          "x-order": 90
+        },
+        "sasTtlSec": {
+          "type": "integer",
+          "title": "Token lifetime (s)",
+          "description": "SAS token lifetime. The client reconnects with a new token before it expires.",
+          "minimum": 60,
+          "maximum": 31536000,
+          "default": 3600,
+          "x-order": 100,
+          "x-show-if": {
+            "azureIotHub.authMode": "sas"
+          }
+        },
+        "apiVersion": {
+          "type": "string",
+          "title": "API version",
+          "description": "api-version in the MQTT username.",
+          "default": "2021-04-12",
+          "x-advanced": true,
+          "x-order": 110
+        },
+        "modelId": {
+          "type": "string",
+          "title": "IoT Plug and Play model ID",
+          "description": "DTDL model ID announced in the username.",
+          "x-advanced": true,
+          "x-order": 120
+        },
+        "topicProperty": {
+          "type": "string",
+          "title": "Topic property",
+          "description": "Name of the message property that carries the logical topic.",
+          "default": "topic",
+          "x-advanced": true,
+          "x-order": 130
+        },
+        "contentType": {
+          "type": "string",
+          "title": "Content type",
+          "description": "$.ct system property (enables message routing on the body).",
+          "default": "application/json",
+          "x-advanced": true,
+          "x-order": 140
+        },
+        "contentEncoding": {
+          "type": "string",
+          "title": "Content encoding",
+          "description": "$.ce system property.",
+          "default": "utf-8",
+          "x-advanced": true,
+          "x-order": 150
+        }
+      },
+      "x-order": 280
+    },
+    "eventGrid": {
+      "type": "object",
+      "title": "Azure Event Grid",
+      "description": "Azure Event Grid namespace MQTT broker.",
+      "x-provider": [
+        "azure-event-grid"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hostname": {
+          "type": "string",
+          "title": "MQTT hostname",
+          "description": "Namespace MQTT hostname, e.g. myns.westeurope-1.ts.eventgrid.azure.net.",
+          "x-order": 10
+        },
+        "authMode": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "x509 = client certificate; entra-jwt = Microsoft Entra ID token (MQTT 5, OAUTH2-JWT); custom-jwt = JWT from your own issuer (MQTT 5, CUSTOM-JWT); webhook = username/password checked by your webhook.",
+          "enum": [
+            "x509",
+            "entra-jwt",
+            "custom-jwt",
+            "webhook"
+          ],
+          "default": "x509",
+          "x-order": 20
+        },
+        "authenticationName": {
+          "type": "string",
+          "title": "Client authentication name",
+          "description": "Sent as the MQTT username for x509 auth. Defaults to the client ID.",
+          "x-order": 30,
+          "x-show-if": {
+            "eventGrid.authMode": [
+              "x509",
+              "webhook"
+            ]
+          }
+        },
+        "entra": {
+          "type": "object",
+          "title": "Entra ID",
+          "description": "Client-credentials flow for an Entra ID application, or a pre-issued token.",
+          "additionalProperties": false,
+          "properties": {
+            "tenantId": {
+              "type": "string",
+              "title": "Tenant ID",
+              "description": "Directory (tenant) ID.",
+              "x-order": 10
+            },
+            "clientId": {
+              "type": "string",
+              "title": "Application (client) ID",
+              "description": "App registration ID.",
+              "x-order": 20
+            },
+            "clientSecret": {
+              "$ref": "#/$defs/secret",
+              "title": "Client secret",
+              "description": "App registration secret.",
+              "x-order": 30,
+              "x-secret": true
+            },
+            "scope": {
+              "type": "string",
+              "title": "Scope",
+              "description": "Token scope.",
+              "default": "https://eventgrid.azure.net/.default",
+              "x-advanced": true,
+              "x-order": 40
+            },
+            "authorityHost": {
+              "type": "string",
+              "title": "Authority host",
+              "description": "Entra authority.",
+              "default": "https://login.microsoftonline.com",
+              "x-advanced": true,
+              "x-order": 50
+            },
+            "token": {
+              "$ref": "#/$defs/secret",
+              "title": "Pre-issued token",
+              "description": "Use this access token instead of the client-credentials flow.",
+              "x-advanced": true,
+              "x-order": 60,
+              "x-secret": true
+            }
+          },
+          "x-order": 40,
+          "x-show-if": {
+            "eventGrid.authMode": "entra-jwt"
+          }
+        },
+        "customJwt": {
+          "$ref": "#/$defs/jwt",
+          "title": "Custom JWT",
+          "description": "Sign a JWT trusted by the namespace's custom JWT issuer, or supply a token.",
+          "x-order": 50,
+          "x-show-if": {
+            "eventGrid.authMode": "custom-jwt"
+          }
+        }
+      },
+      "x-order": 290
+    },
+    "clearblade": {
+      "type": "object",
+      "title": "ClearBlade IoT Core",
+      "description": "ClearBlade IoT Core (Google IoT Core compatible) device.",
+      "x-provider": [
+        "clearblade"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "title": "Project ID",
+          "description": "Project ID; also the JWT audience.",
+          "x-order": 10
+        },
+        "region": {
+          "type": "string",
+          "title": "Region",
+          "description": "Registry region, e.g. us-central1.",
+          "default": "us-central1",
+          "x-order": 20
+        },
+        "registryId": {
+          "type": "string",
+          "title": "Registry ID",
+          "description": "Device registry.",
+          "x-order": 30
+        },
+        "deviceId": {
+          "type": "string",
+          "title": "Device ID",
+          "description": "Device (or gateway) ID.",
+          "x-order": 40
+        },
+        "algorithm": {
+          "type": "string",
+          "title": "Key algorithm",
+          "description": "Algorithm of the device key.",
+          "enum": [
+            "RS256",
+            "ES256"
+          ],
+          "default": "RS256",
+          "x-order": 50
+        },
+        "privateKey": {
+          "$ref": "#/$defs/secret",
+          "title": "Device private key",
+          "description": "PEM private key registered with the device.",
+          "x-order": 60,
+          "x-secret": true
+        },
+        "jwtTtlSec": {
+          "type": "integer",
+          "title": "JWT lifetime (s)",
+          "description": "Token lifetime; at most 24 h.",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 3600,
+          "x-order": 70
+        },
+        "endpoint": {
+          "type": "string",
+          "title": "Endpoint",
+          "description": "regional = {region}-mqtt.clearblade.com; lts = mqtt.2030.ltsapis.goog (long-term support domain).",
+          "enum": [
+            "regional",
+            "lts"
+          ],
+          "default": "regional",
+          "x-order": 80
+        }
+      },
+      "x-order": 300
+    },
+    "emqx": {
+      "type": "object",
+      "title": "EMQX Cloud",
+      "description": "EMQX Cloud deployment.",
+      "x-provider": [
+        "emqx"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "deployment": {
+          "type": "string",
+          "title": "Deployment type",
+          "description": "serverless deployments only allow TLS/WSS and username/password.",
+          "enum": [
+            "dedicated",
+            "serverless"
+          ],
+          "default": "dedicated",
+          "x-order": 10
+        },
+        "jwt": {
+          "$ref": "#/$defs/jwt",
+          "title": "JWT authentication",
+          "description": "Sign a JWT as the password when the deployment uses JWT authentication.",
+          "x-order": 20
+        }
+      },
+      "x-order": 310
+    }
+  },
+  "x-locks": {
+    "generic": [],
+    "aws-iot": [
+      {
+        "field": "publish.qos",
+        "value": {
+          "max": 1
+        },
+        "reason": "AWS IoT Core does not support QoS 2"
+      },
+      {
+        "field": "keepalive",
+        "value": {
+          "min": 30,
+          "max": 1200
+        },
+        "reason": "AWS IoT Core accepts keep-alive between 30 and 1200 s"
+      },
+      {
+        "field": "transport",
+        "value": "tls",
+        "reason": "Certificate authentication uses MQTT over TLS"
+      },
+      {
+        "field": "port",
+        "value": 8883,
+        "reason": "Certificate authentication on the standard MQTT/TLS port"
+      }
+    ],
+    "azure-iot-hub": [
+      {
+        "field": "protocolVersion",
+        "value": "3.1.1",
+        "reason": "IoT Hub supports MQTT 3.1.1 only"
+      },
+      {
+        "field": "transport",
+        "value": "tls",
+        "reason": "IoT Hub requires TLS"
+      },
+      {
+        "field": "port",
+        "value": 8883,
+        "reason": "IoT Hub MQTT port"
+      },
+      {
+        "field": "publish.qos",
+        "value": {
+          "max": 1
+        },
+        "reason": "IoT Hub closes the connection on QoS 2 publishes"
+      },
+      {
+        "field": "publish.retain",
+        "value": false,
+        "reason": "IoT Hub does not retain messages"
+      },
+      {
+        "field": "clientId",
+        "value": "(derived from device/module ID)",
+        "reason": "IoT Hub requires the client ID to be the device ID (or deviceId/moduleId)",
+        "derived": true
+      },
+      {
+        "field": "username",
+        "value": "(derived)",
+        "reason": "IoT Hub requires {hub}/{deviceId}/?api-version=…",
+        "derived": true
+      },
+      {
+        "field": "will.retain",
+        "value": false,
+        "reason": "IoT Hub does not retain messages"
+      }
+    ],
+    "azure-event-grid": [
+      {
+        "field": "keepalive",
+        "value": {
+          "max": 1160
+        },
+        "reason": "Event Grid disconnects clients whose keep-alive exceeds 1160 s"
+      },
+      {
+        "field": "publish.qos",
+        "value": {
+          "max": 1
+        },
+        "reason": "Event Grid supports QoS 0 and 1 only"
+      },
+      {
+        "field": "properties.userProperties",
+        "value": null,
+        "reason": "Event Grid rejects CONNECT packets with user properties"
+      },
+      {
+        "field": "transport",
+        "value": {
+          "enum": [
+            "tls",
+            "wss"
+          ]
+        },
+        "reason": "Event Grid requires TLS"
+      },
+      {
+        "field": "port",
+        "value": 8883,
+        "reason": "Event Grid MQTT port"
+      }
+    ],
+    "clearblade": [
+      {
+        "field": "protocolVersion",
+        "value": "3.1.1",
+        "reason": "ClearBlade IoT Core speaks MQTT 3.1.1"
+      },
+      {
+        "field": "transport",
+        "value": "tls",
+        "reason": "ClearBlade IoT Core requires TLS"
+      },
+      {
+        "field": "port",
+        "value": {
+          "enum": [
+            8883,
+            443
+          ]
+        },
+        "reason": "ClearBlade IoT Core listens on 8883 and 443"
+      },
+      {
+        "field": "username",
+        "value": "unused",
+        "reason": "The username is ignored; the JWT password authenticates the device"
+      },
+      {
+        "field": "clientId",
+        "value": "(derived)",
+        "reason": "Must be projects/{project}/locations/{region}/registries/{registry}/devices/{device}",
+        "derived": true
+      },
+      {
+        "field": "publish.qos",
+        "value": {
+          "max": 1
+        },
+        "reason": "ClearBlade IoT Core supports QoS 0 and 1 only"
+      },
+      {
+        "field": "publish.retain",
+        "value": false,
+        "reason": "ClearBlade IoT Core does not support retained messages"
+      }
+    ],
+    "hivemq": [
+      {
+        "field": "transport",
+        "value": {
+          "enum": [
+            "tls",
+            "wss"
+          ]
+        },
+        "reason": "HiveMQ Cloud only accepts TLS connections"
+      },
+      {
+        "field": "port",
+        "value": 8883,
+        "reason": "HiveMQ Cloud MQTT/TLS port"
+      }
+    ],
+    "emqx": [
+      {
+        "field": "port",
+        "value": 8883,
+        "reason": "EMQX Cloud MQTT/TLS port"
+      }
+    ]
+  }
+}

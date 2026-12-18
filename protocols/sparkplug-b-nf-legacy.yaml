@@ -1,0 +1,303 @@
+# Sparkplug B, NF legacy profile.
+#
+# Reproduces the wire format of NF's built-in Sparkplug edge service (gobac
+# src/sparkplug, SPARKPLUG_PAYLOAD_FORMAT=proto+gzip) so existing consumers keep
+# working when an NF instance moves to this app, and consumes such edge nodes in the
+# host role:
+#   - every payload is gzip-compressed protobuf (inbound: gzip or plain);
+#   - metric names are point uuids (SPARKPLUG_USE_POINT_NAME=false);
+#   - NBIRTH carries "Device Name" (alias 1), "Log Position" (alias 2) and bdSeq as
+#     Int64; device aliases therefore start at 3;
+#   - DBIRTH properties are the point's uuid/name/layer plus every attribute keyed
+#     "<layer>.<attr>" (PREFIX_LAYER_ATTRIBUTES=true);
+#   - DCMD writes use the command context "sparkplug[:<host_id>]" with a 5 minute
+#     lifetime (SPARKPLUG_DCMD_COMMAND_CONTEXT).
+# Kept spec-correct on purpose (legacy consumers accept it): seq is 0..255 per node
+# instead of the WAL version, bdSeq is incremented per session and re-registered in
+# the Will instead of random, DBIRTH carries current values, NCMD rebirth is honored.
+# Not reproduced: the "Instance Id"/"License Id" metrics and the "Log Position"
+# recovery NCMD (WAL replay).
+#
+# Host role against legacy edge nodes: seq validation is off (legacy seq is a WAL
+# version) and NDEATH is accepted whatever its bdSeq (legacy rebirths draw a new
+# random bdSeq without re-registering the Will).
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: sparkplug-b-nf-legacy
+  name: "Sparkplug B (NF legacy)"
+  version: 1.0.0
+  description: >-
+    Sparkplug B with the wire format of NF's built-in Sparkplug service:
+    proto+gzip payloads, uuid metric names, Int64 bdSeq, NF node metrics.
+  tags: [sparkplug, nf-legacy]
+extends: sparkplug-b
+
+parameters:
+  - name: metric_name
+    default: uuid
+  - name: group_id
+    default: normalgw
+  - name: node_id
+    default: "001"
+  - name: node_name
+    type: string
+    label: Node name
+    description: 'Edge: value of the NBIRTH "Device Name" metric (SPARKPLUG_NODE_NAME).'
+    default: Test Node Device
+    roles: [edge]
+
+codecs:
+  spb: {type: sparkplug_b, compression: gzip}
+  spba: {type: sparkplug_b, compression: auto}
+
+writePolicy:
+  contextName: "{{ params.host_id != '' ? 'sparkplug:' & params.host_id : 'sparkplug' }}"
+
+roles:
+  host:
+    behaviors:
+      sequence: {validate: false}
+      session_death: {validate: false}
+    inbound:
+      - {name: birth, codec: spba}
+      - {name: data, codec: spba}
+      - {name: death, codec: spba}
+      - {name: commands, codec: spba}
+      - {name: state, codec: spba}
+  edge:
+    behaviors:
+      alias_table: {start: 3}
+    inbound:
+      - {name: ncmd, codec: spba}
+      - {name: dcmd, codec: spba}
+      - {name: state, codec: spba}
+    outbound:
+      - name: nbirth
+        payload:
+          $replace: true
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics:
+            - {name: Device Name, alias: 1, datatype: String, value: "{{ params.node_name }}"}
+            - {name: Log Position, alias: 2, datatype: String}
+            - {name: bdSeq, datatype: Int64, value: "{{ session.epoch }}"}
+            - {name: "Node Control/Rebirth", datatype: Boolean, value: false}
+      - name: dbirth
+        payload:
+          $replace: true
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics:
+            - $each: "{{ points }}"
+              $as: p
+              name: "{{ p.externalName }}"
+              alias: "{{ $spAlias(p) }}"
+              timestamp: "{{ p.ts }}"
+              datatype: "{{ $spDatatype(p) }}"
+              value: "{{ p.value }}"
+              properties: "{{ $merge($append([{'uuid': p.uuid, 'name': p.name, 'layer': p.layer}], $each(p.attrs, function($v, $k) { {$k: $string($v)} }))) }}"
+      - name: ndeath
+        payload:
+          $replace: true
+          timestamp: "{{ now }}"
+          seq: 0
+          metrics:
+            - {name: bdSeq, datatype: Int64, value: "{{ session.epoch }}"}
+
+fixtures:
+  # Payloads below were produced by NF's Go encoder: gobac
+  # src/proto/gen/go/sparkplug_b (proto.Marshal) + compress/gzip, built exactly like
+  # src/sparkplug makeNBIRTH / the DBIRTH loop / makeMetric / makeNDEATH.
+  - name: host-legacy-nbirth-go
+    description: A legacy NBIRTH (gzip, Int64 bdSeq, NF node metrics) from the Go encoder.
+    role: host
+    route: birth
+    params: {group_id: normalgw, consumer_id: nf-sparkplug}
+    inbound:
+      topic: spBv1.0/normalgw/NBIRTH/001
+      payload_b64: "H4sIAAAAAAAA/+Jo6FjzdJmRkDIXt0tqWWZyqoJfYm6qAKMCT5VASGpxiYJffkqqAkRKSIiLxyc/XSEgvzizJDM/T4BJgUeIn4s1KSU4tVCBJWLf11/XeYTEubg984pLEvOSUxU8UxR4qtgy84pLdA2FRLm4fDKTU/OKoeKsOZnJuoYSDIAAAAD//0F8qwiDAAAA"
+    expect:
+      points:
+        - {key: "nf-sparkplug/normalgw/001//Device Name", value: Test Node Device, attrs: {sparkplug_datatype: String, alias: "1"}}
+        - {key: "nf-sparkplug/normalgw/001//Instance Id", value: inst-1}
+
+  - name: host-legacy-dbirth-go
+    description: >-
+      A legacy DBIRTH (uuid metric name, no value, NF attributes as properties):
+      the point keeps sparkplug-consumer's uuid and gets no fabricated value.
+    role: host
+    route: birth
+    params: {group_id: normalgw, consumer_id: nf-sparkplug}
+    given:
+      birth_certificates: {nodes: {"normalgw/001": {devices: []}}}
+    inbound:
+      topic: spBv1.0/normalgw/DBIRTH/001/260001
+      payload_b64: "H4sIAAAAAAAA/+Jo6FjzdJmRkDgXt2decUliXnKqgmeKAk8VW2ZecYmuoZAoF5dPZnJqXjFUnDUnM1nXUOg8I5eKYZpBqnmicbKuqUWyia5JokGSrmWKUaquWbJhkkGaeaJlqqGhALsCp9ciRi6W0tLMFC6WvMTcVC7WnMTK1CIusYyCHKukxOS81BIrQ72U1LLM5NT4zBQu7tz8lNQcveScxOJiIQ0OHieiLBLi5eBx4nT0CNU1VAh2DBES4OBx4kG2QYiLg8eJzcjMwMDAUEiQg8eJt7i0oCCn0jGzKCQ1t0CiueHAg1XbJjEDAgAA//+xsRrhEgEAAA=="
+    expect:
+      points:
+        - key: "nf-sparkplug/normalgw/001/260001/1f0e7a3c-58c4-4a0b-9d2e-6c1b0f7a9e11"
+          uuid: 9e0089aa-cf47-3b13-9c07-07546af6c76b
+          name: "001/260001/1f0e7a3c-58c4-4a0b-9d2e-6c1b0f7a9e11"
+          value: null
+          attrs: {connection_id: nf-sparkplug, device_id: "260001", alias: "7", sparkplug_datatype: Float, name: AHU-1 SAT, "model.class": supplyAirTemp, "hpl:bacnet:1.device_id": "260001"}
+        - {key: "nf-sparkplug/normalgw/001/260001/Instance Id", value: inst-1}
+
+  - name: host-legacy-ddata-go
+    description: A legacy alias-only DDATA (WAL-version seq) from the Go encoder.
+    role: host
+    route: data
+    params: {group_id: normalgw, consumer_id: nf-sparkplug}
+    given:
+      alias_table: {"normalgw/001": {"7": "1f0e7a3c-58c4-4a0b-9d2e-6c1b0f7a9e11"}}
+      birth_certificates: {nodes: {"normalgw/001": {devices: ["260001"]}}}
+    inbound:
+      topic: spBv1.0/normalgw/DDATA/001/260001
+      payload_b64: "H4sIAAAAAAAA/+J40b/m6TIjIQEBdokv3SCmAmcqA0OEo0TDgX8PVm2bxAwIAAD//xHDN7IiAAAA"
+    expect:
+      points: [{uuid: 9e0089aa-cf47-3b13-9c07-07546af6c76b, value: 13.5, ts: 1728400000500}]
+      publishes: []
+
+  - name: host-legacy-ndeath-go
+    description: A legacy NDEATH is accepted even when its bdSeq differs from the NBIRTH's.
+    role: host
+    route: death
+    params: {group_id: normalgw, consumer_id: nf-sparkplug}
+    given:
+      session_death: {births: {"normalgw/001": 12}}
+      points:
+        9e0089aa-cf47-3b13-9c07-07546af6c76b: {uuid: 9e0089aa-cf47-3b13-9c07-07546af6c76b, layer: mqtt, attrs: {sparkplug_group: normalgw, edge_node_id: "001", device_id: "260001"}}
+    inbound:
+      topic: spBv1.0/normalgw/NDEATH/001
+      payload_b64: "H4sIAAAAAAAA/+Jo6FjzdJmREC8Xa1JKcGphxL6vv67zCIlzcXvmFZck5iWnKnimKPBUsWXmFZfoGgqJcnH5ZCan5hVDxVlzMpN1DSUYAAEAAP//FtFB+0gAAAA="
+    expect:
+      stale: [9e0089aa-cf47-3b13-9c07-07546af6c76b]
+
+  - name: host-go-vector-types
+    description: >-
+      The datatype vector of test/unit/codecs-sparkplug-go-vectors.json (plain
+      protobuf from the Go encoder) decodes to typed point values.
+    role: host
+    route: data
+    params: {group_id: G}
+    given:
+      alias_table: {"G/N": {"12": "neg"}}
+      birth_certificates: {nodes: {"G/N": {devices: [D]}}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload_b64: "CICIrOWmMhIwCglBSFUtMS9TQVQQCxiAiKzlpjIgCUoTCgdlbmdVbml0EggIDEIEZGVnQ2UzM1NBEgwKAmk4IAFQ+////w8SDQoDdTMyIAdQgNCs8w4SEgoDaTY0IARYtfaT8Ijc////ARISCgN1NjQgCFj///////////8BEhAKA2RibCAKaQAAAAAAgDVAEgoKBGJvb2wgC3ABEg4KA3N0ciAMegVoZWxsbxINCgJkdCANWPuIrOWmMhIQCgVieXRlcyARggEEAQID/xIKCgRudWxsIAk4ARIMEAwgAygBUODy+f8PEgsKBWJkU2VxIAhYBxgD"
+    expect:
+      points:
+        - {key: "fixture/G/N/D/AHU-1/SAT", value: 13.2, attrs: {engUnit: degC}}
+        - {key: "fixture/G/N/D/i8", value: -5}
+        - {key: "fixture/G/N/D/u32", value: 4000000000}
+        - {key: "fixture/G/N/D/i64", value: -1234567890123}
+        - {key: "fixture/G/N/D/u64", value: "18446744073709551615"}
+        - {key: "fixture/G/N/D/bool", value: true}
+        - {key: "fixture/G/N/D/str", value: hello}
+        - {key: "fixture/G/N/D/dt", value: 1728400000123}
+        - {key: "fixture/G/N/D/bytes", value: AQID/w==}
+        - {key: "fixture/G/N/D/null", value: null}
+        - {key: "fixture/G/N/D/neg", value: -100000, historical: true}
+
+  - name: edge-nbirth
+    $replace: true
+    description: Legacy NBIRTH node metrics with an Int64 bdSeq.
+    role: edge
+    route: nbirth
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+    expect:
+      topic: spBv1.0/G/NBIRTH/N
+      payload:
+        seq: 0
+        metrics:
+          - {name: Device Name, alias: 1, datatype: String, value: Test Node Device}
+          - {name: Log Position, alias: 2, datatype: String}
+          - {name: bdSeq, datatype: Int64, value: 0}
+          - {name: "Node Control/Rebirth", datatype: Boolean, value: false}
+
+  - name: edge-dbirth
+    $replace: true
+    description: Legacy DBIRTH metrics are named by point uuid, aliases start at 3, attributes become properties.
+    role: edge
+    route: dbirth
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+      group: {device: AHU-1}
+      points:
+        - {uuid: 00000000-0000-4000-8000-000000000001, name: AHU-1 SAT, layer: hpl:bacnet:1, externalName: 00000000-0000-4000-8000-000000000001, value: 13.4, attrs: {device_id: "260001", "model.class": supplyAirTemp}}
+    expect:
+      topic: spBv1.0/G/DBIRTH/N/AHU-1
+      payload:
+        seq: 1
+        metrics:
+          - name: 00000000-0000-4000-8000-000000000001
+            alias: 3
+            datatype: Double
+            value: 13.4
+            properties: {uuid: 00000000-0000-4000-8000-000000000001, name: AHU-1 SAT, layer: "hpl:bacnet:1", device_id: "260001", "model.class": supplyAirTemp}
+
+  - name: edge-ddata-births-device-first
+    $replace: true
+    role: edge
+    route: ddata
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400001000
+      group: {device: AHU-1}
+      points:
+        - {uuid: 00000000-0000-4000-8000-000000000001, externalName: 00000000-0000-4000-8000-000000000001, value: 13.5, ts: 1728400000500}
+    expect:
+      topic: spBv1.0/G/DDATA/N/AHU-1
+      payload:
+        seq: 2
+        metrics: [{alias: 3, datatype: Double, value: 13.5, timestamp: 1728400000500}]
+      publishes:
+        - {topic: spBv1.0/G/DBIRTH/N/AHU-1, payload: {seq: 1, metrics: [{name: 00000000-0000-4000-8000-000000000001, alias: 3}]}}
+
+  - name: edge-ndeath
+    $replace: true
+    description: Legacy NDEATH (seq 0, Int64 bdSeq).
+    role: edge
+    route: ndeath
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+    expect:
+      topic: spBv1.0/G/NDEATH/N
+      payload: {seq: 0, metrics: [{name: bdSeq, datatype: Int64, value: 0}]}
+
+  - name: edge-ncmd-rebirth
+    $replace: true
+    role: edge
+    route: ncmd
+    params: {group_id: G, node_id: N}
+    inbound:
+      topic: spBv1.0/G/NCMD/N
+      payload: {timestamp: 1728400000000, metrics: [{name: "Node Control/Rebirth", datatype: Boolean, value: true}]}
+    expect:
+      events: [{name: sparkplug.rebirth}]
+      publishes:
+        - topic: spBv1.0/G/NBIRTH/N
+          payload: {seq: 0, metrics: [{name: Device Name}, {name: Log Position}, {name: bdSeq, datatype: Int64, value: 0}]}
+
+  - name: edge-state-offline-death
+    $replace: true
+    role: edge
+    route: state
+    params: {group_id: G, node_id: N, host_id: SCADA}
+    given:
+      host_state: {online: true, timestamp: 1728399990000}
+    inbound:
+      topic: spBv1.0/STATE/SCADA
+      payload: {online: false, timestamp: 1728400000000}
+    expect:
+      publishes:
+        - {topic: spBv1.0/G/NDEATH/N, payload: {metrics: [{name: bdSeq, datatype: Int64, value: 0}]}}
+
+  # Inherited spec fixtures whose expectations differ in this profile.
+  - {name: host-seq-gap-rebirth, $remove: true}
+  - {name: host-ndeath-stale-bdseq-ignored, $remove: true}

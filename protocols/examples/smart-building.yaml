@@ -1,0 +1,118 @@
+# Smart Building telemetry: a template for general building data.
+#
+#  - One message per device on {prefix}/{site}/{device}/telemetry.
+#  - Every point of the device as a map keyed by point name, with value, units and quality.
+#  - The site level comes from the asset table (column `site`) when the integration has a
+#    mapping, else from the `site` parameter.
+#  - Publishes on change and as a full update every `full_every`.
+#
+# Copy it (Protocols → Export, change id/name, Import) to adapt topics or fields.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: smart-building
+  name: Smart Building telemetry
+  version: 1.0.0
+  description: Per-device telemetry on {prefix}/{site}/{device}/telemetry with value, units and quality per point.
+  tags: [template, json, building]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: building
+    pattern: "^[^+#]+$"
+    required: true
+  - name: site
+    type: string
+    label: Site
+    description: Site level of the topic when the asset table has no `site`.
+    default: site
+    pattern: "^[^/+#]+$"
+  - name: full_every
+    type: duration
+    label: Full update every
+    default: 5m
+  - name: units_vocab
+    type: enum
+    label: Units format
+    enum: [symbol, dbo, udmi, bacnet]
+    default: symbol
+  - name: ts_format
+    type: enum
+    label: Timestamp format
+    enum: [iso, epoch_ms, epoch_s]
+    default: iso
+
+codecs:
+  j: {type: json, nan: drop}
+
+functions:
+  tsOut:
+    params: [ms]
+    body: "params.ts_format = 'epoch_ms' ? $epoch(ms) : (params.ts_format = 'epoch_s' ? $epoch(ms, 's') : $ts(ms))"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: "{{ params.full_every }}", cov: true}
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'nf'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), $snake(p.name)) }}"
+      group: device
+    outbound:
+      - name: telemetry
+        trigger: [interval, cov]
+        topic: "{{ params.prefix }}/{{ $coalesce(group.asset.site, params.site) }}/{{ group.device }}/telemetry"
+        codec: j
+        qos: 1
+        payload:
+          timestamp: "{{ $tsOut(now) }}"
+          device: "{{ group.device }}"
+          points:
+            $eachMap: "{{ points }}"
+            $as: p
+            $key: "{{ p.externalName }}"
+            $value:
+              value: "{{ p.value }}"
+              units: "{{ $units(p.units, params.units_vocab) }}"
+              quality: "{{ p.quality }}"
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: telemetry
+    role: edge
+    route: telemetry
+    context:
+      group: {device: ahu-1}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: supply_air_temp, value: 13.4, ts: 1728400000000, units: DEGREES_CELSIUS, quality: 1}
+        - {uuid: "00000000-0000-4000-8000-0000000000b2", externalName: supply_fan_status, value: true, ts: 1728400000000, quality: 0}
+      now: 1728400000000
+    expect:
+      topic: building/site/ahu-1/telemetry
+      payload:
+        timestamp: "2024-10-08T15:06:40.000Z"
+        device: ahu-1
+        points:
+          supply_air_temp: {value: 13.4, units: "°C", quality: 1}
+          supply_fan_status: {value: true, quality: 0}
+      exact: true
+      valid: true
+  - name: telemetry-asset-site-epoch
+    description: The asset table's `site` replaces the parameter; DBO units; epoch time.
+    role: edge
+    route: telemetry
+    params: {ts_format: epoch_ms, units_vocab: dbo}
+    context:
+      group: {device: ahu-1, asset: {site: hq}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: supply_air_temp, value: 13.4, units: DEGREES_CELSIUS}
+      now: 1728400000000
+    expect:
+      topic: building/hq/ahu-1/telemetry
+      payload: {timestamp: 1728400000000, points: {supply_air_temp: {units: degrees_celsius}}}
+      valid: true

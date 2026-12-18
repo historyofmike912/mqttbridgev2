@@ -1,0 +1,107 @@
+# Energy Meter readings: a template for electricity, gas and water meters.
+#
+#  - One message per meter on {prefix}/{site}/{device}.
+#  - Readings as an array of {name, value, unit}; values rounded to `decimals`.
+#  - Epoch-millisecond timestamp; published on a fixed interval (meters change constantly,
+#    so there is no change-of-value publishing by default).
+#  - Values that are not numbers are left out (validation rule: readings must be numeric).
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: energy-meter
+  name: Energy Meter readings
+  version: 1.0.0
+  description: Meter readings as an array of {name, value, unit} on {prefix}/{site}/{device}, epoch timestamps, fixed interval.
+  tags: [template, json, energy]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: energy
+    pattern: "^[^+#]+$"
+    required: true
+  - name: site
+    type: string
+    label: Site
+    description: Site level of the topic when the asset table has no `site`.
+    default: site
+    pattern: "^[^/+#]+$"
+  - name: interval
+    type: duration
+    label: Publish every
+    default: 15m
+  - name: decimals
+    type: integer
+    label: Decimals
+    default: 3
+    minimum: 0
+    maximum: 9
+
+codecs:
+  j: {type: json, nan: drop}
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: "{{ params.interval }}", cov: false}
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'meter'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), $camel(p.name)) }}"
+      group: device
+    outbound:
+      - name: readings
+        trigger: [interval]
+        topic: "{{ params.prefix }}/{{ $coalesce(group.asset.site, params.site) }}/{{ group.device }}"
+        codec: j
+        qos: 1
+        payload:
+          meterId: "{{ group.device }}"
+          ts: "{{ $epoch(now) }}"
+          readings:
+            - $each: "{{ points }}"
+              $as: p
+              $if: "{{ $exists($num(p.value)) }}"
+              name: "{{ p.externalName }}"
+              value: "{{ $round($num(p.value), params.decimals) }}"
+              unit: "{{ $units(p.units, 'symbol') }}"
+
+validation:
+  - {rule: numeric, path: "$.readings[*].value"}
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: readings
+    role: edge
+    route: readings
+    context:
+      group: {device: meter-7, asset: {site: hq}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", externalName: activePower, value: 42.51234, units: KILOWATTS}
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", externalName: energy, value: 182334.2, units: KILOWATT_HOURS}
+        - {uuid: "00000000-0000-4000-8000-0000000000c3", externalName: meterStatus, value: "comm fault"}
+      now: 1728400000000
+    expect:
+      topic: energy/hq/meter-7
+      payload:
+        meterId: meter-7
+        ts: 1728400000000
+        readings:
+          - {name: activePower, value: 42.512, unit: kW}
+          - {name: energy, value: 182334.2, unit: kWh}
+      exact: true
+      valid: true
+  - name: readings-decimals
+    role: edge
+    route: readings
+    params: {decimals: 0, site: plant-2}
+    context:
+      group: {device: meter-7}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", externalName: activePower, value: 42.51234, units: KILOWATTS}
+      now: 1728400000000
+    expect:
+      topic: energy/plant-2/meter-7
+      payload: {readings: [{name: activePower, value: 43, unit: kW}]}
+      valid: true

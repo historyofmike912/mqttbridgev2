@@ -1,0 +1,822 @@
+# Sparkplug B 3.0 (Eclipse Sparkplug), host and edge roles, spec-correct.
+#
+# Host role (Host Application): ingests NBIRTH/DBIRTH/NDATA/DDATA/NDEATH/DDEATH into
+# NF points, requests rebirths, publishes its STATE, and turns NF writes into
+# NCMD/DCMD. Point identity matches NF's sparkplug-consumer, so points ingested by
+# that service keep their uuids and history: uuid = MD5(f47ac10b-…,
+# "<consumer_id>/<group>/<node>/<device>/<metric>") with the same attributes.
+#
+# Edge role (Edge Node): exports NF points as one edge node; every device group is a
+# Sparkplug device. NBIRTH/DBIRTH (with aliases and current values), DDATA by
+# exception, DDEATH, NDEATH as the MQTT Will. DCMD writes go to NF through the
+# command service (writeback); NCMD "Node Control/Rebirth" republishes the births.
+#
+# Behavior order matters: birth_certificates must come before sequence (edge), so a
+# render skipped before the device is born does not consume a seq.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: sparkplug-b
+  name: "Sparkplug B 3.0"
+  version: 1.0.0
+  description: >-
+    Eclipse Sparkplug B 3.0 over MQTT. Host role ingests edge nodes into NF points
+    (compatible with NF's sparkplug-consumer point identity) and writes back with
+    NCMD/DCMD; edge role publishes NF points as a Sparkplug edge node with births,
+    aliases, seq/bdSeq, rebirth and primary-host STATE handling.
+  homepage: https://sparkplug.eclipse.org/specification/
+  tags: [sparkplug, scada, ignition]
+
+parameters:
+  - name: group_id
+    type: string
+    label: Group ID
+    description: >-
+      Sparkplug group. Edge: the group this node publishes in. Host: the group to
+      subscribe to; "+" or empty subscribes to every group.
+    default: NF
+    pattern: "^[^/#]*$"
+  - name: node_id
+    type: string
+    label: Edge node ID
+    description: Sparkplug edge node id of this NF instance.
+    default: nf-edge
+    pattern: "^[^/+#]+$"
+    required: true
+    roles: [edge]
+  - name: host_id
+    type: string
+    label: Host application ID
+    description: >-
+      Host: this host application's id, used for the retained STATE topic
+      spBv1.0/STATE/<host_id> (leave empty to not publish STATE). Edge: the primary
+      host application to follow; when set, births wait for it to be online and
+      writes are released when it goes offline.
+    default: ""
+    pattern: "^[^/+#]*$"
+  - name: compression
+    type: enum
+    enum: [auto, none, gzip]
+    label: Payload compression
+    description: >-
+      gzip compresses every published payload. auto (default) publishes uncompressed
+      and accepts both gzip and plain payloads on receive; none accepts plain only.
+    default: auto
+    advanced: true
+  - name: metric_name
+    type: enum
+    label: Metric names
+    description: "Edge: name metrics after the NF point name, or its uuid."
+    enum: [name, uuid]
+    default: name
+    roles: [edge]
+  - name: device_id
+    type: string
+    label: Device id expression
+    description: >-
+      Edge: JSONata expression giving the Sparkplug device id of a point `p`
+      (points without one are not exported).
+    default: "$coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'))"
+    roles: [edge]
+    advanced: true
+  - name: ddata_names
+    type: boolean
+    label: Names in DDATA
+    description: "Edge: also send metric names (not only aliases) in DDATA."
+    default: false
+    roles: [edge]
+    advanced: true
+  - name: dbirth_page_size
+    type: integer
+    label: DBIRTH page size
+    description: "Edge: split a device's DBIRTH into messages of at most this many metrics (0 = no split)."
+    default: 0
+    minimum: 0
+    roles: [edge]
+    advanced: true
+  - name: write_priority
+    type: integer
+    label: Write priority
+    description: "Edge: command service priority of DCMD writes."
+    default: 10
+    minimum: 1
+    maximum: 16
+    roles: [edge]
+  - name: command_lifetime
+    type: duration
+    label: Write lifetime
+    description: "Edge: DCMD writes are reverted after this long without a refresh (0 = until released)."
+    default: 5m
+    roles: [edge]
+  - name: on_host_offline
+    type: enum
+    label: When the primary host goes offline
+    description: "Edge, with host_id: release (cancel) DCMD writes, or keep them."
+    enum: [release, keep]
+    default: release
+    roles: [edge]
+  - name: reorder_timeout
+    type: duration
+    label: Reorder timeout
+    description: "Host: how long to wait for a missing seq before requesting a rebirth."
+    default: 2s
+    roles: [host]
+    advanced: true
+  - name: rebirth_min_interval
+    type: duration
+    label: Rebirth request interval
+    description: "Host: at most one rebirth request per edge node per interval."
+    default: 10s
+    roles: [host]
+    advanced: true
+  - name: node_metrics
+    type: boolean
+    label: Ingest node metrics
+    description: "Host: create points for edge-node (NBIRTH/NDATA) metrics, not only device metrics."
+    default: true
+    roles: [host]
+  - name: writable
+    type: boolean
+    label: Writable points
+    description: "Host: NF may write ingested points (sent as NCMD/DCMD), unless a metric has property readOnly=true."
+    default: true
+    roles: [host]
+  - name: consumer_id
+    type: string
+    label: Legacy connection id
+    description: >-
+      Host: connection id hashed into point uuids. Set it to the id of the NF
+      sparkplug-consumer connection being replaced so existing points keep their
+      history; empty uses the integration id.
+    default: ""
+    roles: [host]
+    advanced: true
+
+connection:
+  protocolVersions: ["3.1.1", "5"]
+  maxQos: 2
+  retain: allowed
+
+codecs:
+  spb: {type: sparkplug_b, compression: "{{ params.compression }}"}
+
+writePolicy:
+  priority: "{{ params.write_priority }}"
+  context: integration
+  contextName: "sparkplug:{{ integration.id }}"
+  lifetime: "{{ params.command_lifetime > 0 ? params.command_lifetime : 'none' }}"
+  extendOnWrite: true
+  relinquish: onNull
+  onDisconnect: keep
+
+roles:
+  # ------------------------------------------------------------------ host
+  host:
+    description: Sparkplug Host Application.
+    behaviors:
+      birth_certificates:
+        reorderTimeout: "{{ params.reorder_timeout }}"
+        minInterval: "{{ params.rebirth_min_interval }}"
+      sequence: {}
+      alias_table: {}
+      session_death: {}
+      host_state: {}
+    identity:
+      layer: "hpl:sparkplug:{{ integration.id }}"
+      uuid: {namespace: "f47ac10b-58cc-4372-a567-0e02b2c3d479", algorithm: md5}
+    subscribe:
+      - {topic: "spBv1.0/{{ params.group_id = '' ? '+' : params.group_id }}/#", qos: 0}
+      - {topic: "spBv1.0/STATE/{{ params.host_id = '' ? '+' : params.host_id }}", qos: 1}
+    inbound:
+      - name: birth
+        description: NBIRTH/DBIRTH define metrics (aliases, datatypes, properties) and carry current values.
+        topic: "spBv1.0/{group}/{type:NBIRTH|DBIRTH}/{node}/{device?}"
+        codec: spb
+        kind: data
+        when: "{{ (params.group_id in ['', '+'] or t.group = params.group_id) and (params.node_metrics or t.device != '') }}"
+        foreach:
+          path: "{{ msg.metrics }}"
+          as: m
+          where: "{{ m.name != null and m.name != 'bdSeq' }}"
+        point: &point
+          key: "{{ (params.consumer_id != '' ? params.consumer_id : integration.id) & '/' & t.group & '/' & t.node & '/' & t.device & '/' & m.name }}"
+          name: "{{ t.node & '/' & t.device & '/' & m.name }}"
+          parent: "{{ t.device != '' ? t.node & '/' & t.device : t.node }}"
+          attrs:
+            connection_id: "{{ params.consumer_id != '' ? params.consumer_id : integration.id }}"
+            connection_name: "{{ integration.name }}"
+            sparkplug_group: "{{ t.group }}"
+            edge_node_id: "{{ t.node }}"
+            device_id: "{{ t.device }}"
+            metric_name: "{{ m.name }}"
+            sparkplug_datatype: "{{ m.datatype_name }}"
+            alias: "{{ m.alias != null ? $string(m.alias) }}"
+            "*": "{{ m.properties }}"
+          units: "{{ $unitsFrom(m.properties.engUnit, 'symbol') }}"
+          writable: "{{ params.writable and $not(m.properties.readOnly = true) }}"
+          value: "{{ m.is_null ? null : ($type(m.value) in ['object', 'array'] ? $string(m.value) : (m.value != null ? m.value)) }}"
+          timestamp: "{{ $coalesce(m.timestamp, msg.timestamp, now) }}"
+          historical: "{{ m.is_historical }}"
+      - name: data
+        description: NDATA/DDATA; alias-only metrics are resolved by alias_table.
+        topic: "spBv1.0/{group}/{type:NDATA|DDATA}/{node}/{device?}"
+        codec: spb
+        kind: data
+        when: "{{ (params.group_id in ['', '+'] or t.group = params.group_id) and (params.node_metrics or t.device != '') }}"
+        foreach:
+          path: "{{ msg.metrics }}"
+          as: m
+          where: "{{ m.name != null and m.name != 'bdSeq' }}"
+        point: *point
+      - name: death
+        description: >-
+          NDEATH (only when its bdSeq matches the current NBIRTH) marks the node's
+          points stale; DDEATH marks the device's points stale.
+        topic: "spBv1.0/{group}/{type:NDEATH|DDEATH}/{node}/{device?}"
+        codec: spb
+        kind: death
+        when: "{{ params.group_id in ['', '+'] or t.group = params.group_id }}"
+      - name: commands
+        description: NCMD/DCMD from host applications (including our own) are not data.
+        topic: "spBv1.0/{group}/{type:NCMD|DCMD}/{node}/{device?}"
+        codec: spb
+        kind: ignore
+      - name: state
+        description: Host application STATE; host_state republishes ours if it is set offline.
+        topic: "spBv1.0/STATE/{host}"
+        codec: spb
+        kind: event
+        event:
+          name: sparkplug.state
+          data: {host: "{{ t.host }}", msg: "{{ msg }}"}
+    writes:
+      group: "{{ w.point.attrs.sparkplug_group & '/' & w.point.attrs.edge_node_id & '/' & w.point.attrs.device_id }}"
+      topic: "{{ 'spBv1.0/' & writes[0].point.attrs.sparkplug_group & (writes[0].point.attrs.device_id ? '/DCMD/' & writes[0].point.attrs.edge_node_id & '/' & writes[0].point.attrs.device_id : '/NCMD/' & writes[0].point.attrs.edge_node_id) }}"
+      codec: spb
+      qos: 0
+      payload:
+        timestamp: "{{ now }}"
+        metrics:
+          - $each: "{{ writes }}"
+            $as: w
+            name: "{{ w.point.attrs.metric_name }}"
+            datatype: "{{ w.point.attrs.sparkplug_datatype }}"
+            value: "{{ w.relinquish ? null : w.value }}"
+            is_null: "{{ w.relinquish = true }}"
+      confirm: {mode: echo, timeout: 10s}
+
+  # ------------------------------------------------------------------ edge
+  edge:
+    description: Sparkplug Edge Node; each NF device group is a Sparkplug device.
+    behaviors:
+      birth_certificates:
+        pageSize: "{{ params.dbirth_page_size }}"
+        waitForHost: "{{ params.host_id != '' }}"
+      alias_table: {}
+      sequence: {}
+      session_death: {}
+      host_state:
+        onHostOffline: "{{ params.on_host_offline }}"
+      scheduler:
+        defaults: {cov: true, partial: true}
+        republishOnConnect: false
+      writeback: {}
+    export:
+      device: "{{ $eval(params.device_id, $) }}"
+      name: "{{ params.metric_name = 'uuid' ? p.uuid : p.name }}"
+      group: device
+      collisions: withhold
+    subscribe:
+      - {topic: "spBv1.0/{{ params.group_id }}/NCMD/{{ params.node_id }}", qos: 0}
+      - {topic: "spBv1.0/{{ params.group_id }}/DCMD/{{ params.node_id }}/+", qos: 0}
+      - {topic: "spBv1.0/STATE/+", qos: 1}
+    outbound:
+      - name: nbirth
+        description: Node birth; seq restarts at 0, bdSeq matches the registered NDEATH Will.
+        trigger: birth
+        group: integration
+        topic: "spBv1.0/{{ params.group_id }}/NBIRTH/{{ params.node_id }}"
+        codec: spb
+        qos: 0
+        retain: false
+        payload:
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics:
+            - {name: bdSeq, datatype: UInt64, value: "{{ session.epoch }}"}
+            - {name: "Node Control/Rebirth", datatype: Boolean, value: false}
+      - name: dbirth
+        description: Device birth with every metric, its alias, datatype, units and current value.
+        trigger: birth
+        group: device
+        topic: "spBv1.0/{{ params.group_id }}/DBIRTH/{{ params.node_id }}/{{ group.device }}"
+        codec: spb
+        qos: 0
+        retain: false
+        payload:
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics:
+            - $each: "{{ points }}"
+              $as: p
+              name: "{{ p.externalName }}"
+              alias: "{{ $spAlias(p) }}"
+              timestamp: "{{ p.ts }}"
+              datatype: "{{ $spDatatype(p) }}"
+              value: "{{ p.value }}"
+              properties:
+                engUnit: "{{ $units(p.units, 'symbol') }}"
+      - name: ddata
+        description: Device data by exception, alias-only metrics.
+        trigger: cov
+        group: device
+        topic: "spBv1.0/{{ params.group_id }}/DDATA/{{ params.node_id }}/{{ group.device }}"
+        codec: spb
+        qos: 0
+        retain: false
+        payload:
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics:
+            - $each: "{{ points }}"
+              $as: p
+              name: "{{ params.ddata_names ? p.externalName }}"
+              alias: "{{ $spAlias(p) }}"
+              timestamp: "{{ p.ts }}"
+              datatype: "{{ $spDatatype(p) }}"
+              value: "{{ p.value }}"
+      - name: ddeath
+        description: Device death, for a device that is no longer exported.
+        trigger: death
+        group: device
+        topic: "spBv1.0/{{ params.group_id }}/DDEATH/{{ params.node_id }}/{{ group.device }}"
+        codec: spb
+        qos: 0
+        payload:
+          timestamp: "{{ now }}"
+          seq: "{{ seq }}"
+          metrics: []
+      - name: ndeath
+        description: Node death; registered as the MQTT Will before every connect and published on a graceful stop.
+        trigger: death
+        group: integration
+        topic: "spBv1.0/{{ params.group_id }}/NDEATH/{{ params.node_id }}"
+        codec: spb
+        qos: 1
+        payload:
+          timestamp: "{{ now }}"
+          metrics:
+            - {name: bdSeq, datatype: UInt64, value: "{{ session.epoch }}"}
+    inbound:
+      - name: ncmd
+        description: NCMD "Node Control/Rebirth" = true republishes NBIRTH and every DBIRTH.
+        topic: "spBv1.0/{group}/{type:NCMD}/{node}"
+        codec: spb
+        kind: command
+        when: "{{ t.group = params.group_id and t.node = params.node_id }}"
+        foreach:
+          path: "{{ msg.metrics }}"
+          as: m
+          where: "{{ m.name = 'Node Control/Rebirth' and m.value = true }}"
+        event: {name: sparkplug.rebirth, data: {reason: ncmd}}
+      - name: dcmd
+        description: DCMD metrics (by name or alias) become NF writes through the command service.
+        topic: "spBv1.0/{group}/{type:DCMD}/{node}/{device}"
+        codec: spb
+        kind: write
+        when: "{{ t.group = params.group_id and t.node = params.node_id }}"
+        foreach:
+          path: "{{ msg.metrics }}"
+          as: m
+          where: "{{ $boolean(m.uuid) or $boolean(m.name) }}"
+        write:
+          target: "{{ $coalesce(m.uuid, m.name) }}"
+          device: "{{ t.device }}"
+          value: "{{ m.is_null ? null : m.value }}"
+          relinquish: "{{ m.is_null = true }}"
+      - name: state
+        description: Primary host STATE (followed by host_state when host_id is set).
+        topic: "spBv1.0/STATE/{host}"
+        codec: spb
+        kind: event
+        event:
+          name: sparkplug.state
+          data: {host: "{{ t.host }}", msg: "{{ msg }}"}
+
+fixtures:
+  # ---------------------------------------------------------------- host
+  - name: host-nbirth
+    description: NBIRTH creates node-metric points (bdSeq is session metadata, not a point).
+    role: host
+    route: birth
+    params: {group_id: G}
+    inbound:
+      topic: spBv1.0/G/NBIRTH/N
+      payload:
+        timestamp: 1728400000000
+        seq: 0
+        metrics:
+          - {name: bdSeq, datatype: UInt64, value: 3}
+          - {name: "Node Control/Rebirth", datatype: Boolean, value: false}
+          - {name: Temp, alias: 1, datatype: Double, value: 21.5, properties: {engUnit: "°C"}}
+    expect:
+      points:
+        - {key: "fixture/G/N//Temp", uuid: 62cbd161-511c-34e7-a37e-a4ca65e02773, name: "N//Temp", value: 21.5, units: DEGREES_CELSIUS,
+           attrs: {sparkplug_group: G, edge_node_id: N, device_id: "", metric_name: Temp, sparkplug_datatype: Double, alias: "1"}}
+        - {key: "fixture/G/N//Node Control/Rebirth", value: false}
+      publishes: []
+
+  - name: host-dbirth-learns-aliases
+    description: >-
+      DBIRTH defines metrics, properties and aliases (uuid identical to
+      sparkplug-consumer's). The node is known, so no rebirth request.
+    role: host
+    route: birth
+    params: {group_id: G}
+    given:
+      birth_certificates: {nodes: {"G/N": {devices: []}}}
+    inbound:
+      topic: spBv1.0/G/DBIRTH/N/D
+      payload:
+        timestamp: 1728400000000
+        seq: 1
+        metrics:
+          - {name: "AHU-1/SAT", alias: 11, datatype: Float, value: 13.2, properties: {engUnit: "°C", description: Supply air}}
+          - {name: "AHU-1/Occ", alias: 12, datatype: Boolean, value: true, properties: {readOnly: true}}
+    expect:
+      points:
+        - key: "fixture/G/N/D/AHU-1/SAT"
+          uuid: 342cc422-e124-39ef-887b-22069c386dcb
+          name: "N/D/AHU-1/SAT"
+          parent: N/D
+          value: 13.2
+          units: DEGREES_CELSIUS
+          writable: true
+          attrs: {connection_id: fixture, sparkplug_group: G, edge_node_id: N, device_id: D, metric_name: "AHU-1/SAT", sparkplug_datatype: Float, alias: "11", engUnit: "°C", description: Supply air}
+        - {key: "fixture/G/N/D/AHU-1/Occ", value: true, writable: false}
+      publishes: []
+
+  - name: host-dbirth-unknown-node
+    description: A DBIRTH from a node without an NBIRTH triggers a rebirth request (NCMD).
+    role: host
+    route: birth
+    params: {group_id: G}
+    inbound:
+      topic: spBv1.0/G/DBIRTH/N/D
+      payload: {timestamp: 1728400000000, seq: 1, metrics: [{name: x, alias: 1, datatype: Double, value: 1.5}]}
+    expect:
+      points: [{key: "fixture/G/N/D/x", value: 1.5}]
+      publishes:
+        - topic: spBv1.0/G/NCMD/N
+          payload: {metrics: [{name: "Node Control/Rebirth", datatype: Boolean, value: true}]}
+
+  - name: host-ddata-alias-only
+    description: DDATA with alias-only metrics, resolved through the aliases learned from the DBIRTH.
+    role: host
+    route: data
+    params: {group_id: G}
+    given:
+      alias_table: {"G/N": {"11": "AHU-1/SAT", "12": "AHU-1/Occ"}}
+      birth_certificates: {nodes: {"G/N": {devices: [D]}}}
+      sequence: {"G/N": {expected: 2}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload: {timestamp: 1728400001000, seq: 2, metrics: [{alias: 11, datatype: Float, value: 13.4, timestamp: 1728400000900}]}
+    expect:
+      points: [{key: "fixture/G/N/D/AHU-1/SAT", uuid: 342cc422-e124-39ef-887b-22069c386dcb, value: 13.4, ts: 1728400000900}]
+      publishes: []
+
+  - name: host-ndata
+    description: NDATA updates node metrics by name.
+    role: host
+    route: data
+    params: {group_id: G}
+    given:
+      birth_certificates: {nodes: {"G/N": {devices: []}}}
+    inbound:
+      topic: spBv1.0/G/NDATA/N
+      payload: {timestamp: 1728400001000, seq: 3, metrics: [{name: Temp, datatype: Double, value: 22}]}
+    expect:
+      points: [{key: "fixture/G/N//Temp", value: 22}]
+      publishes: []
+
+  - name: host-ddata-unknown-alias
+    description: An alias without a birth cannot be resolved; it is skipped and a rebirth is requested.
+    role: host
+    route: data
+    params: {group_id: G}
+    given:
+      birth_certificates: {nodes: {"G/N": {devices: [D]}}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload: {timestamp: 1728400001000, seq: 2, metrics: [{alias: 99, datatype: Double, value: 1}]}
+    expect:
+      points: []
+      publishes:
+        - {topic: spBv1.0/G/NCMD/N, payload: {metrics: [{name: "Node Control/Rebirth", value: true}]}}
+
+  - name: host-ddata-unknown-device
+    description: DDATA from a device without a DBIRTH requests a rebirth.
+    role: host
+    route: data
+    params: {group_id: G}
+    given:
+      birth_certificates: {nodes: {"G/N": {devices: [OTHER]}}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload: {timestamp: 1728400001000, seq: 2, metrics: [{name: x, datatype: Double, value: 1}]}
+    expect:
+      points: [{key: "fixture/G/N/D/x", value: 1}]
+      publishes: [{topic: spBv1.0/G/NCMD/N}]
+
+  - name: host-seq-gap-rebirth
+    description: >-
+      seq 5 arrives when 3 was expected. With reorder_timeout 0 the gap is not
+      waited for: the data is ingested and a rebirth is requested at once.
+    role: host
+    route: data
+    params: {group_id: G, reorder_timeout: 0}
+    given:
+      alias_table: {"G/N": {"11": "AHU-1/SAT"}}
+      birth_certificates: {nodes: {"G/N": {devices: [D]}}}
+      sequence: {"G/N": {expected: 3}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload: {timestamp: 1728400001000, seq: 5, metrics: [{alias: 11, datatype: Float, value: 14}]}
+    expect:
+      points: [{key: "fixture/G/N/D/AHU-1/SAT", value: 14}]
+      publishes:
+        - {topic: spBv1.0/G/NCMD/N, payload: {metrics: [{name: "Node Control/Rebirth", datatype: Boolean, value: true}]}}
+
+  - name: host-seq-in-order
+    description: The expected seq (wrapping 255 → 0) raises nothing.
+    role: host
+    route: data
+    params: {group_id: G, reorder_timeout: 0}
+    given:
+      alias_table: {"G/N": {"11": "AHU-1/SAT"}}
+      birth_certificates: {nodes: {"G/N": {devices: [D]}}}
+      sequence: {"G/N": {expected: 0}}
+    inbound:
+      topic: spBv1.0/G/DDATA/N/D
+      payload: {timestamp: 1728400001000, seq: 0, metrics: [{alias: 11, datatype: Float, value: 14}]}
+    expect:
+      points: [{key: "fixture/G/N/D/AHU-1/SAT", value: 14}]
+      publishes: []
+
+  - name: host-ndeath-stale-bdseq-ignored
+    description: An NDEATH whose bdSeq differs from the current NBIRTH (a late Will from an old session) is dropped.
+    role: host
+    route: death
+    params: {group_id: G}
+    given:
+      session_death: {births: {"G/N": 5}}
+      points:
+        342cc422-e124-39ef-887b-22069c386dcb: {uuid: 342cc422-e124-39ef-887b-22069c386dcb, layer: mqtt, name: "N/D/AHU-1/SAT", attrs: {sparkplug_group: G, edge_node_id: N, device_id: D}}
+    inbound:
+      topic: spBv1.0/G/NDEATH/N
+      payload: {timestamp: 1728400002000, metrics: [{name: bdSeq, datatype: UInt64, value: 4}]}
+    expect:
+      stale: []
+      publishes: []
+
+  - name: host-ndeath-marks-stale
+    description: An NDEATH with the current bdSeq marks every point of the node stale.
+    role: host
+    route: death
+    params: {group_id: G}
+    given:
+      session_death: {births: {"G/N": 5}}
+      points:
+        342cc422-e124-39ef-887b-22069c386dcb: {uuid: 342cc422-e124-39ef-887b-22069c386dcb, layer: mqtt, name: "N/D/AHU-1/SAT", attrs: {sparkplug_group: G, edge_node_id: N, device_id: D}}
+        62cbd161-511c-34e7-a37e-a4ca65e02773: {uuid: 62cbd161-511c-34e7-a37e-a4ca65e02773, layer: mqtt, name: "N//Temp", attrs: {sparkplug_group: G, edge_node_id: N, device_id: ""}}
+    inbound:
+      topic: spBv1.0/G/NDEATH/N
+      payload: {timestamp: 1728400002000, metrics: [{name: bdSeq, datatype: UInt64, value: 5}]}
+    expect:
+      stale: [342cc422-e124-39ef-887b-22069c386dcb, 62cbd161-511c-34e7-a37e-a4ca65e02773]
+
+  - name: host-ddeath-marks-device-stale
+    description: A DDEATH marks only that device's points stale.
+    role: host
+    route: death
+    params: {group_id: G}
+    given:
+      points:
+        342cc422-e124-39ef-887b-22069c386dcb: {uuid: 342cc422-e124-39ef-887b-22069c386dcb, layer: mqtt, name: "N/D/AHU-1/SAT", attrs: {sparkplug_group: G, edge_node_id: N, device_id: D}}
+        62cbd161-511c-34e7-a37e-a4ca65e02773: {uuid: 62cbd161-511c-34e7-a37e-a4ca65e02773, layer: mqtt, name: "N//Temp", attrs: {sparkplug_group: G, edge_node_id: N, device_id: ""}}
+    inbound:
+      topic: spBv1.0/G/DDEATH/N/D
+      payload: {timestamp: 1728400002000, seq: 9, metrics: []}
+    expect:
+      stale: [342cc422-e124-39ef-887b-22069c386dcb]
+
+  - name: host-commands-ignored
+    description: NCMD/DCMD seen on the group subscription (ours or another host's) are ignored.
+    role: host
+    route: commands
+    params: {group_id: G}
+    inbound:
+      topic: spBv1.0/G/DCMD/N/D
+      payload: {timestamp: 1728400002000, metrics: [{name: x, datatype: Double, value: 1}]}
+    expect:
+      matched: [commands]
+      points: []
+      publishes: []
+
+  - name: host-state-republish
+    description: Our own STATE set offline (a late Will) while we are connected is republished online.
+    role: host
+    route: state
+    params: {host_id: SCADA}
+    inbound:
+      topic: spBv1.0/STATE/SCADA
+      payload: {online: false, timestamp: 1728399999000}
+    expect:
+      events: [{name: sparkplug.state, data: {host: SCADA, msg: {online: false}}}]
+      publishes:
+        - {topic: spBv1.0/STATE/SCADA, retain: true, qos: 1}
+
+  - name: host-write-dcmd
+    description: An NF write to an ingested device metric is published as a DCMD with the birth datatype.
+    role: host
+    driverWrites:
+      - point: {uuid: 342cc422-e124-39ef-887b-22069c386dcb, name: "N/D/AHU-1/SAT", attrs: {sparkplug_group: G, edge_node_id: N, device_id: D, metric_name: "AHU-1/SAT", sparkplug_datatype: Float}}
+        value: 18.5
+    expect:
+      publishes:
+        - topic: spBv1.0/G/DCMD/N/D
+          payload: {metrics: [{name: "AHU-1/SAT", datatype: Float, value: 18.5}]}
+
+  - name: host-write-ncmd
+    description: A write to a node metric is published as an NCMD.
+    role: host
+    driverWrites:
+      - point: {uuid: 62cbd161-511c-34e7-a37e-a4ca65e02773, name: "N//Setpoint", attrs: {sparkplug_group: G, edge_node_id: N, device_id: "", metric_name: Setpoint, sparkplug_datatype: Double}}
+        value: 21
+    expect:
+      publishes:
+        - topic: spBv1.0/G/NCMD/N
+          payload: {metrics: [{name: Setpoint, datatype: Double, value: 21}]}
+
+  # ---------------------------------------------------------------- edge
+  - name: edge-nbirth
+    description: NBIRTH carries seq 0, the session bdSeq (UInt64) and Node Control/Rebirth = false.
+    role: edge
+    route: nbirth
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+    expect:
+      topic: spBv1.0/G/NBIRTH/N
+      payload:
+        timestamp: 1728400000000
+        seq: 0
+        metrics:
+          - {name: bdSeq, datatype: UInt64, value: 0}
+          - {name: "Node Control/Rebirth", datatype: Boolean, value: false}
+
+  - name: edge-dbirth
+    description: DBIRTH assigns aliases and fixes datatypes; it carries values and units.
+    role: edge
+    route: dbirth
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+      group: {device: AHU-1}
+      points:
+        - {uuid: 00000000-0000-4000-8000-000000000001, externalName: SAT, value: 13.4, ts: 1728399990000, units: DEGREES_CELSIUS}
+        - {uuid: 00000000-0000-4000-8000-000000000002, externalName: Occ, value: true, ts: 1728399990000}
+        - {uuid: 00000000-0000-4000-8000-000000000003, externalName: Mode, value: "auto", ts: 1728399990000}
+    expect:
+      topic: spBv1.0/G/DBIRTH/N/AHU-1
+      payload:
+        seq: 1
+        metrics:
+          - {name: SAT, alias: 1, datatype: Double, value: 13.4, timestamp: 1728399990000, properties: {engUnit: "°C"}}
+          - {name: Occ, alias: 2, datatype: Boolean, value: true}
+          - {name: Mode, alias: 3, datatype: String, value: auto}
+
+  - name: edge-ddata-births-device-first
+    description: >-
+      DDATA for a device without a DBIRTH in this session publishes the DBIRTH
+      first; DDATA then carries alias-only metrics and the next seq.
+    role: edge
+    route: ddata
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400001000
+      group: {device: AHU-1}
+      points:
+        - {uuid: 00000000-0000-4000-8000-000000000001, externalName: SAT, value: 13.5, ts: 1728400000500}
+    expect:
+      topic: spBv1.0/G/DDATA/N/AHU-1
+      payload:
+        seq: 2
+        metrics: [{alias: 1, datatype: Double, value: 13.5, timestamp: 1728400000500}]
+      publishes:
+        - {topic: spBv1.0/G/DBIRTH/N/AHU-1, payload: {seq: 1, metrics: [{name: SAT, alias: 1, value: 13.5}]}}
+
+  - name: edge-ddeath
+    description: DDEATH carries the node seq and no metrics.
+    role: edge
+    route: ddeath
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+      group: {device: AHU-1}
+    expect:
+      topic: spBv1.0/G/DDEATH/N/AHU-1
+      payload: {timestamp: 1728400000000, seq: 1, metrics: []}
+
+  - name: edge-ndeath
+    description: NDEATH (also the Will) carries only bdSeq, no seq.
+    role: edge
+    route: ndeath
+    params: {group_id: G, node_id: N}
+    context:
+      now: 1728400000000
+    expect:
+      exact: false
+      topic: spBv1.0/G/NDEATH/N
+      payload: {metrics: [{name: bdSeq, datatype: UInt64, value: 0}]}
+
+  - name: edge-ncmd-rebirth
+    description: NCMD Node Control/Rebirth = true republishes NBIRTH (seq 0, same bdSeq) and the DBIRTHs.
+    role: edge
+    route: ncmd
+    params: {group_id: G, node_id: N}
+    inbound:
+      topic: spBv1.0/G/NCMD/N
+      payload: {timestamp: 1728400000000, metrics: [{name: "Node Control/Rebirth", datatype: Boolean, value: true}]}
+    expect:
+      events: [{name: sparkplug.rebirth}]
+      publishes:
+        - topic: spBv1.0/G/NBIRTH/N
+          payload: {seq: 0, metrics: [{name: bdSeq, value: 0}, {name: "Node Control/Rebirth", value: false}]}
+
+  - name: edge-ncmd-other-metric
+    description: An NCMD without Node Control/Rebirth = true does not rebirth.
+    role: edge
+    route: ncmd
+    params: {group_id: G, node_id: N}
+    inbound:
+      topic: spBv1.0/G/NCMD/N
+      payload: {timestamp: 1728400000000, metrics: [{name: "Node Control/Rebirth", datatype: Boolean, value: false}]}
+    expect:
+      events: []
+      publishes: []
+
+  - name: edge-dcmd-write
+    description: DCMD metrics become NF writes (through the command service) to the named point of the device.
+    role: edge
+    route: dcmd
+    params: {group_id: G, node_id: N}
+    given:
+      points:
+        - {uuid: 00000000-0000-4000-8000-000000000010, name: SAT_SP, device: AHU-1, externalName: SAT_SP, writable: true, value: 16}
+    inbound:
+      topic: spBv1.0/G/DCMD/N/AHU-1
+      payload: {timestamp: 1728400000000, metrics: [{name: SAT_SP, datatype: Double, value: 18}]}
+    expect:
+      matched: [dcmd]
+      writes: [{uuid: 00000000-0000-4000-8000-000000000010, target: SAT_SP, device: AHU-1, value: 18}]
+      errors: []
+
+  - name: edge-state-online-births
+    description: With a primary host, births wait for its STATE online.
+    role: edge
+    route: state
+    params: {group_id: G, node_id: N, host_id: SCADA}
+    inbound:
+      topic: spBv1.0/STATE/SCADA
+      payload: {online: true, timestamp: 1728400000000}
+    expect:
+      events: [{name: sparkplug.state, data: {host: SCADA}}]
+      publishes:
+        - {topic: spBv1.0/G/NBIRTH/N, payload: {seq: 0}}
+
+  - name: edge-state-offline-death
+    description: When the primary host goes offline the node publishes NDEATH (then reconnects with a new bdSeq).
+    role: edge
+    route: state
+    params: {group_id: G, node_id: N, host_id: SCADA}
+    given:
+      host_state: {online: true, timestamp: 1728399990000}
+    inbound:
+      topic: spBv1.0/STATE/SCADA
+      payload: {online: false, timestamp: 1728400000000}
+    expect:
+      publishes:
+        - {topic: spBv1.0/G/NDEATH/N, payload: {metrics: [{name: bdSeq, value: 0}]}}
+
+  - name: edge-state-other-host-ignored
+    description: STATE of a host other than the primary is ignored.
+    role: edge
+    route: state
+    params: {group_id: G, node_id: N, host_id: SCADA}
+    inbound:
+      topic: spBv1.0/STATE/OTHER
+      payload: {online: true, timestamp: 1728400000000}
+    expect:
+      publishes: []

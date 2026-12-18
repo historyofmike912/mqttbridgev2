@@ -1,0 +1,372 @@
+# Microsoft DMCE Software Defined Lease Telemetry (SDLT), MQTT option.
+#
+# Read-only ("diode") export of NF points to the lease provider's broker,
+# which Microsoft subscribes to as a client on {SITE}/# (see
+# docs/ms-sdlt-broker.md for the broker side). Payload rules from the SDLT
+# technical requirements V2 (2026-04-01):
+#  - Value is always a number; discrete/alarm points are 0 (normal) / 1
+#    (abnormal), with per-point polarity; no null, NaN or strings.
+#  - EventTime is the observed time in UTC (Z) with 3 or 4 fractional digits.
+#  - Every tag is sent at least once every 60 s: heartbeats repeat the last
+#    known value with IsIntegrity = 1.
+#  - Tag names are unique per site, contain none of  ?=",\n\r, and stay stable
+#    across NF renames (pinned).
+#  - TelemetryType is "Mechanical" or "Electrical" (point template field
+#    `telemetryType`, default Mechanical).
+#  - MQTT 3.1.1, QoS >= 1.
+# The lease provider may choose one of four payload shapes (`shape`):
+#  a  flat array of self-contained datapoints (one message per site)
+#  b  site envelope {Datacenter, EventTime, Events: [...]}
+#  c  per-device envelope {payload: {timestamp, deviceName, telemetryType, quality, tags: [{name, value}]}}
+#  d  per-device, per-tag fields {payload: {telemetryType, tags: [{name, timestamp, value, quality}]}}
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: ms-sdlt
+  name: Microsoft SDLT (MQTT)
+  version: 1.0.0
+  description: Read-only telemetry export in the Microsoft DMCE SDLT payload format (shapes a-d), heartbeat <= 60 s, pinned sanitized tag names.
+  tags: [microsoft, dmce, sdlt, example]
+
+parameters:
+  - name: site_name
+    type: string
+    label: Site name (topic root)
+    description: LEASE_PROVIDER_SITE_NAME. Microsoft subscribes to {site_name}/#.
+    default: LP_SITE
+    pattern: "^[^/+#]+$"
+    required: true
+  - name: shape
+    type: enum
+    label: Payload shape
+    description: "a: flat array; b: site envelope; c: per-device envelope; d: per-device with per-tag fields."
+    enum: [a, b, c, d]
+    default: a
+    required: true
+  - name: topic_suffix
+    type: string
+    label: Topic suffix (shapes a, b)
+    description: Shapes a and b publish to {site_name}/{topic_suffix}; c and d to {site_name}/{device}.
+    default: telemetry
+    pattern: "^[^+#]+$"
+  - name: datacenter
+    type: string
+    label: Datacenter (shape b)
+    description: Value of the Datacenter field. Empty = site_name.
+    default: ""
+  - name: tag_prefix
+    type: string
+    label: Tag name prefix
+    description: Prepended to every tag name, e.g. a site or region code ("LP."), to keep names unique across sites.
+    default: ""
+  - name: include_device
+    type: boolean
+    label: Include device in tag names
+    description: Tag name = prefix + device + separator + point tag.
+    default: true
+  - name: tag_separator
+    type: string
+    label: Tag separator
+    default: "."
+  - name: forbidden_chars
+    type: string
+    label: Forbidden tag characters
+    description: Characters replaced in tag names (SDLT, Jan 2026 - space ? = " , \n \r).
+    default: " ?=\",\n\r"
+    advanced: true
+  - name: replacement
+    type: string
+    label: Replacement character
+    default: "_"
+    advanced: true
+  - name: default_telemetry_type
+    type: enum
+    label: Default TelemetryType
+    description: Used when the point template has no telemetryType (SDLT recommends Mechanical).
+    enum: [Mechanical, Electrical]
+    default: Mechanical
+  - name: time_digits
+    type: integer
+    label: EventTime fractional digits
+    description: SDLT shows YYYY-MM-DDTHH:mm:ss.ssssZ; examples use 3 digits. Either is accepted.
+    enum: [3, 4]
+    default: 3
+  - name: include_quality
+    type: boolean
+    label: Include Quality
+    default: true
+  - name: include_integrity
+    type: boolean
+    label: Include IsIntegrity
+    default: true
+
+connection:
+  protocolVersions: ["3.1.1"]
+  minQos: 1
+
+codecs:
+  j: {type: json, nan: drop}
+
+functions:
+  value:
+    params: [pt]
+    body: >-
+      (
+        $v := pt.value;
+        $pol := $coalesce(pt.map.polarity, 'normal');
+        $type($v) = 'boolean' or pt.map.kind in ['binary', 'alarm', 'status'] ? $bool01($v, $pol)
+          : $type($v) = 'number' ? $v
+          : $type($v) = 'string' ? $coalesce($num($v), $enumIndex(pt, $v))
+      )
+  ttype:
+    params: [pt]
+    body: "$coalesce(pt.map.telemetryType, $attr(pt, 'sdlt_telemetry_type'), params.default_telemetry_type)"
+  etime:
+    params: [ms]
+    body: "$ts(ms, {'zone': 'Z', 'digits': params.time_digits})"
+  rel:
+    params: [name, dev]
+    body: "$substring(name, 0, $length(dev & params.tag_separator)) = dev & params.tag_separator ? $substring(name, $length(dev & params.tag_separator)) : name"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults:
+          cov: true
+          partial: true
+          min_interval: 1s
+          max_interval: 55s
+          heartbeat_payload: due
+      pinned_names: {}
+    export:
+      device: "{{ $sanitize($coalesce(p.asset.device, $attr(p, 'sdlt_device'), $attr(p, 'model.equipRef'), $attr(p, 'equipRef'), p.parentName), params.forbidden_chars & '/+#', params.replacement) }}"
+      name: "{{ $sanitize(params.tag_prefix & (params.include_device and p.device ? p.device & params.tag_separator : '') & $coalesce(p.map.tag, $attr(p, 'sdlt_tag'), p.name), params.forbidden_chars, params.replacement) }}"
+      group: device
+      collisions: withhold
+      pin: true
+    outbound:
+      - name: shape_a
+        description: "Shape a: flat array of self-contained datapoints, one message per site."
+        trigger: [cov, heartbeat]
+        group: integration
+        when: "{{ params.shape = 'a' }}"
+        topic: "{{ params.site_name }}/{{ params.topic_suffix }}"
+        codec: j
+        qos: 1
+        paging: {maxBytes: 262144}
+        payload:
+          - $each: "{{ points }}"
+            $as: p
+            $if: "{{ $exists($value(p)) }}"
+            Datapoint: "{{ p.externalName }}"
+            TelemetryType: "{{ $ttype(p) }}"
+            Value: "{{ $value(p) }}"
+            EventTime: "{{ $etime(p.ts) }}"
+            Quality: "{{ params.include_quality ? p.quality : '$omit' }}"
+            IsIntegrity: "{{ params.include_integrity ? (p.trigger = 'heartbeat' ? 1 : 0) : '$omit' }}"
+      - name: shape_b
+        description: "Shape b: site envelope. EventTime is top level; each event carries its own EventTime only when the observed times differ."
+        trigger: [cov, heartbeat]
+        group: integration
+        when: "{{ params.shape = 'b' }}"
+        topic: "{{ params.site_name }}/{{ params.topic_suffix }}"
+        codec: j
+        qos: 1
+        paging: {maxBytes: 262144}
+        payload:
+          Datacenter: "{{ params.datacenter != '' ? params.datacenter : params.site_name }}"
+          EventTime: "{{ $etime($max(points.ts)) }}"
+          Events:
+            - $each: "{{ points }}"
+              $as: p
+              $if: "{{ $exists($value(p)) }}"
+              Datapoint: "{{ p.externalName }}"
+              TelemetryType: "{{ $ttype(p) }}"
+              Value: "{{ $value(p) }}"
+              EventTime: "{{ $count($distinct(points.ts)) > 1 ? $etime(p.ts) : '$omit' }}"
+              Quality: "{{ params.include_quality ? p.quality : '$omit' }}"
+              IsIntegrity: "{{ params.include_integrity ? (p.trigger = 'heartbeat' ? 1 : 0) : '$omit' }}"
+      - name: shape_c
+        description: "Shape c: one message per device; device-level timestamp, telemetryType and quality (worst of its tags); tag names relative to the device."
+        trigger: [cov, heartbeat]
+        when: "{{ params.shape = 'c' }}"
+        topic: "{{ params.site_name }}/{{ group.device }}"
+        codec: j
+        qos: 1
+        payload:
+          payload:
+            timestamp: "{{ $etime($max(points.ts)) }}"
+            deviceName: "{{ group.device }}"
+            telemetryType: "{{ $coalesce(group.asset.telemetryType, $ttype(points[0])) }}"
+            quality: "{{ params.include_quality ? $min(points.quality) : '$omit' }}"
+            tags:
+              - $each: "{{ points }}"
+                $as: p
+                $if: "{{ $exists($value(p)) }}"
+                name: "{{ $rel(p.externalName, group.device) }}"
+                timestamp: "{{ $count($distinct(points.ts)) > 1 ? $etime(p.ts) : '$omit' }}"
+                value: "{{ $value(p) }}"
+      - name: shape_d
+        description: "Shape d: one message per device; every tag carries its own name, timestamp, value and quality."
+        trigger: [cov, heartbeat]
+        when: "{{ params.shape = 'd' }}"
+        topic: "{{ params.site_name }}/{{ group.device }}"
+        codec: j
+        qos: 1
+        payload:
+          payload:
+            telemetryType: "{{ $coalesce(group.asset.telemetryType, $ttype(points[0])) }}"
+            tags:
+              - $each: "{{ points }}"
+                $as: p
+                $if: "{{ $exists($value(p)) }}"
+                name: "{{ p.externalName }}"
+                timestamp: "{{ $etime(p.ts) }}"
+                value: "{{ $value(p) }}"
+                quality: "{{ params.include_quality ? p.quality : '$omit' }}"
+
+validation:
+  - {name: tag-chars, rule: forbidden_chars, path: "$..Datapoint", chars: " ?=\",\n\r"}
+  - {name: tag-chars-cd, rule: forbidden_chars, path: "$..tags[*].name", chars: " ?=\",\n\r"}
+  - {name: device-chars, rule: forbidden_chars, path: "$..deviceName", chars: " ?=\",\n\r"}
+  - {name: tag-unique, rule: unique, path: "$..Datapoint", scope: integration}
+  - {name: tag-unique-c, rule: unique, path: "$..tags[*].name", scope: message, routes: [shape_c]}
+  - {name: tag-unique-d, rule: unique, path: "$..tags[*].name", scope: integration, routes: [shape_d]}
+  - {name: value-numeric, rule: numeric, path: "$..Value"}
+  - {name: value-numeric-cd, rule: numeric, path: "$..tags[*].value"}
+  - {name: telemetry-type, rule: enum, path: "$..TelemetryType", values: [Electrical, Mechanical]}
+  - {name: telemetry-type-cd, rule: enum, path: "$..telemetryType", values: [Electrical, Mechanical]}
+  - {name: quality, rule: enum, path: "$..Quality", values: [0, 1]}
+  - {name: quality-cd, rule: enum, path: "$..quality", values: [0, 1]}
+  - {name: integrity, rule: enum, path: "$..IsIntegrity", values: [0, 1]}
+  - {name: event-time, rule: timestamp, path: "$..EventTime", format: iso_utc, digits: [3, 4]}
+  - {name: event-time-cd, rule: timestamp, path: "$..timestamp", format: iso_utc, digits: [3, 4]}
+
+fixtures:
+  # SDLT V2 §4.2.3, Payload Datapoint Example 1
+  - name: shape-a
+    role: edge
+    route: shape_a
+    params: {shape: a, site_name: LP_DC}
+    context:
+      group: {key: fixture}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: LP.Datapoint.PDUInput.Kwhr, value: 4603563.52, ts: 1712706636876, quality: 1, trigger: cov, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000b2", externalName: LP.Datapoint.MSB.Summary.Alarm, value: true, ts: 1712706636876, quality: 1, trigger: heartbeat, map: {telemetryType: Electrical, kind: alarm, polarity: inverted}}
+        - {uuid: "00000000-0000-4000-8000-0000000000b3", externalName: LP.Datapoint.Text, value: "n/a", ts: 1712706636876, quality: 1}
+      now: 1712706640000
+    expect:
+      topic: LP_DC/telemetry
+      payload:
+        - {Datapoint: LP.Datapoint.PDUInput.Kwhr, TelemetryType: Electrical, Value: 4603563.52, EventTime: "2024-04-09T23:50:36.876Z", Quality: 1, IsIntegrity: 0}
+        - {Datapoint: LP.Datapoint.MSB.Summary.Alarm, TelemetryType: Electrical, Value: 0, EventTime: "2024-04-09T23:50:36.876Z", Quality: 1, IsIntegrity: 1}
+      exact: true
+      valid: true
+  # §4.2.4, Payload Datapoint and EventTime (same EventTime for all → top level)
+  - name: shape-b
+    role: edge
+    route: shape_b
+    params: {shape: b, site_name: LP_DC}
+    context:
+      group: {key: fixture}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: LP.Datapoint.PDUInput.Kwhr, value: 4603563.52, ts: 1712706636876, quality: 1, trigger: cov, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000b2", externalName: LP.Datapoint.MSB.Summary.Alarm, value: false, ts: 1712706636876, quality: 1, trigger: heartbeat, map: {telemetryType: Electrical, kind: alarm}}
+      now: 1712706640000
+    expect:
+      topic: LP_DC/telemetry
+      payload:
+        Datacenter: LP_DC
+        EventTime: "2024-04-09T23:50:36.876Z"
+        Events:
+          - {Datapoint: LP.Datapoint.PDUInput.Kwhr, TelemetryType: Electrical, Value: 4603563.52, Quality: 1, IsIntegrity: 0}
+          - {Datapoint: LP.Datapoint.MSB.Summary.Alarm, TelemetryType: Electrical, Value: 0, Quality: 1, IsIntegrity: 1}
+      exact: true
+      valid: true
+  - name: shape-b-mixed-times
+    description: When observed times differ, each event keeps its own EventTime (4 digits here).
+    role: edge
+    route: shape_b
+    params: {shape: b, site_name: LP_DC, time_digits: 4}
+    context:
+      group: {key: fixture}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000b1", externalName: LP.A, value: 1, ts: 1712706636876, quality: 1}
+        - {uuid: "00000000-0000-4000-8000-0000000000b2", externalName: LP.B, value: 2, ts: 1712706630000, quality: 0}
+    expect:
+      payload:
+        EventTime: "2024-04-09T23:50:36.8760Z"
+        Events:
+          - {Datapoint: LP.A, TelemetryType: Mechanical, EventTime: "2024-04-09T23:50:36.8760Z", Quality: 1}
+          - {Datapoint: LP.B, EventTime: "2024-04-09T23:50:30.0000Z", Quality: 0}
+      valid: true
+  # §4.2.5, Payload Datapoints per Device (as an array)
+  - name: shape-c
+    role: edge
+    route: shape_c
+    params: {shape: c, site_name: LP_DC}
+    context:
+      group: {device: COLO1-PDU01}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vab, value: 240.14645217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vbc, value: 120.14445217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c3", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vca, value: 120.14745217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+      now: 1711592010000
+    expect:
+      topic: LP_DC/COLO1-PDU01
+      payload:
+        payload:
+          timestamp: "2024-03-28T02:13:25.113Z"
+          deviceName: COLO1-PDU01
+          telemetryType: Electrical
+          quality: 0
+          tags:
+            - {name: Volt.Vab, value: 240.14645217391305}
+            - {name: Volt.Vbc, value: 120.14445217391305}
+            - {name: Volt.Vca, value: 120.14745217391305}
+      exact: true
+      valid: true
+  # §4.2.6, Payload Datapoints per Device (individual datapoint)
+  - name: shape-d
+    role: edge
+    route: shape_d
+    params: {shape: d, site_name: LP_DC}
+    context:
+      group: {device: COLO1-PDU01}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000c1", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vab, value: 240.14645217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c2", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vbc, value: 120.14445217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+        - {uuid: "00000000-0000-4000-8000-0000000000c3", device: COLO1-PDU01, externalName: COLO1-PDU01.Volt.Vca, value: 120.14745217391305, ts: 1711592005113, quality: 0, map: {telemetryType: Electrical}}
+      now: 1711592010000
+    expect:
+      topic: LP_DC/COLO1-PDU01
+      payload:
+        payload:
+          telemetryType: Electrical
+          tags:
+            - {name: COLO1-PDU01.Volt.Vab, timestamp: "2024-03-28T02:13:25.113Z", value: 240.14645217391305, quality: 0}
+            - {name: COLO1-PDU01.Volt.Vbc, timestamp: "2024-03-28T02:13:25.113Z", value: 120.14445217391305, quality: 0}
+            - {name: COLO1-PDU01.Volt.Vca, timestamp: "2024-03-28T02:13:25.113Z", value: 120.14745217391305, quality: 0}
+      exact: true
+      valid: true
+  - name: shape-gating
+    description: Routes for the other shapes do not publish.
+    role: edge
+    route: shape_d
+    params: {shape: a}
+    context:
+      group: {device: COLO1-PDU01}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000c1", externalName: COLO1-PDU01.Volt.Vab, value: 1, ts: 1711592005113}]
+    expect:
+      count: 0
+  - name: forbidden-chars-flagged
+    description: A tag name pinned or mapped with forbidden characters fails validation.
+    role: edge
+    route: shape_a
+    params: {shape: a}
+    context:
+      group: {key: fixture}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000d1", externalName: "AHU 1?SAT", value: 13.2, ts: 1711592005113, quality: 1}]
+    expect:
+      valid: false

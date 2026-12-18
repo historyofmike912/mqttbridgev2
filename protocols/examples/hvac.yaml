@@ -1,0 +1,137 @@
+# HVAC pointset with setpoint commands: a template for air handlers, VAVs and fan coils.
+#
+#  - One message per device on {site}/{system}/{device}/events/pointset:
+#    {timestamp, points: {<name>: {present_value, units}}}, timestamps in the site time zone.
+#  - Commands: {site}/{system}/{device}/config with {points: {<name>: {value}}} writes the
+#    named points of that device through the NF command service. `value: null` releases a
+#    write. Broker writes are released after `relinquish_after`, and give way when the BMS or
+#    an operator changes the point. `commands_enabled` is the kill switch.
+#  - Only writable points are written.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: hvac
+  name: HVAC pointset
+  version: 1.0.0
+  description: Per-device pointset on {site}/{system}/{device}/events/pointset; setpoint writes from {site}/{system}/{device}/config.
+  tags: [template, json, hvac]
+
+parameters:
+  - name: site
+    type: string
+    label: Site
+    description: Site level of the topic when the asset table has no `site`.
+    default: site
+    pattern: "^[^/+#]+$"
+    required: true
+  - name: system
+    type: string
+    label: System
+    default: hvac
+    pattern: "^[^/+#]+$"
+    required: true
+  - name: timezone
+    type: string
+    label: Site time zone
+    description: IANA zone (or a fixed offset like +01:00) for timestamps.
+    default: UTC
+  - name: full_every
+    type: duration
+    label: Full update every
+    default: 10m
+  - name: commands_enabled
+    type: boolean
+    label: Allow commands from the broker
+    description: Kill switch. Off refuses every config write.
+    default: true
+  - name: relinquish_after
+    type: duration
+    label: Release broker writes after
+    description: 0 = keep until the broker sends null or the BMS overrides.
+    default: 30m
+
+codecs:
+  j: {type: json, nan: drop}
+
+writePolicy:
+  allow: "{{ params.commands_enabled = true and p.writable = true }}"
+  lifetime: "{{ params.relinquish_after > 0 ? params.relinquish_after : 'none' }}"
+  onLocalOverride: yield
+  contextName: "hvac:{{ group.device }}"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: "{{ params.full_every }}", cov: true}
+      writeback: {}
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'nf'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), $snake(p.name)) }}"
+      group: device
+    outbound:
+      - name: pointset
+        trigger: [interval, cov]
+        topic: "{{ $coalesce(group.asset.site, params.site) }}/{{ params.system }}/{{ group.device }}/events/pointset"
+        codec: j
+        qos: 1
+        payload:
+          timestamp: "{{ $ts(now, {'zone': params.timezone}) }}"
+          points:
+            $eachMap: "{{ points }}"
+            $as: p
+            $key: "{{ p.externalName }}"
+            $value:
+              present_value: "{{ p.value }}"
+              units: "{{ $units(p.units, 'dbo') }}"
+    inbound:
+      - name: config
+        topic: "{site}/{system}/{device}/config"
+        codec: j
+        kind: write
+        foreach: {path: "{{ msg.points }}", as: [k, v]}
+        write:
+          target: "{{ k }}"
+          device: "{{ t.device }}"
+          value: "{{ $type(v) = 'object' ? v.value : v }}"
+          relinquish: "{{ ($type(v) = 'object' ? v.value : v) = null }}"
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: pointset
+    role: edge
+    route: pointset
+    params: {site: hv, timezone: Europe/London}
+    context:
+      group: {device: ahu-1003001}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d1", externalName: supply_air_temperature_sensor, value: 13.4, units: DEGREES_CELSIUS}
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", externalName: supply_air_temperature_setpoint, value: 13, units: DEGREES_CELSIUS}
+      now: 1728400000000
+    expect:
+      topic: hv/hvac/ahu-1003001/events/pointset
+      payload:
+        timestamp: "2024-10-08T16:06:40.000+01:00"
+        points:
+          supply_air_temperature_sensor: {present_value: 13.4, units: degrees_celsius}
+          supply_air_temperature_setpoint: {present_value: 13, units: degrees_celsius}
+      exact: true
+      valid: true
+  - name: config-writes
+    description: Each named point of the device is written; null releases; unknown names are reported.
+    role: edge
+    route: config
+    given:
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", name: SAT SP, device: ahu-1003001, externalName: supply_air_temperature_setpoint, writable: true}
+        - {uuid: "00000000-0000-4000-8000-0000000000d3", name: Fan SP, device: ahu-1003001, externalName: supply_fan_speed_setpoint, writable: true}
+    inbound:
+      topic: hv/hvac/ahu-1003001/config
+      payload: {points: {supply_air_temperature_setpoint: {value: 20}, supply_fan_speed_setpoint: {value: null}, no_such_point: {value: 1}}}
+    expect:
+      writes:
+        - {uuid: "00000000-0000-4000-8000-0000000000d2", value: 20}
+        - {uuid: "00000000-0000-4000-8000-0000000000d3", relinquish: true}
+      errors: ["unknown write target ahu-1003001/no_such_point"]

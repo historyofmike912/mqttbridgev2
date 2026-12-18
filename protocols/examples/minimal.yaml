@@ -1,0 +1,80 @@
+# Minimal valid protocol definition: one edge outbound route, one host
+# inbound route, each with a fixture. Used to exercise the schema and loader.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: minimal
+  name: Minimal JSON
+  version: 1.0.0
+  description: Publishes point values as JSON and ingests them back.
+  tags: [example]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: nf
+    pattern: "^[A-Za-z0-9_-]+$"
+    required: true
+
+codecs:
+  j: {type: json, nan: drop}
+
+roles:
+  edge:
+    export:
+      device: "{{ p.attrs.device_id }}"
+      name: "{{ p.name }}"
+      group: device
+    outbound:
+      - name: values
+        trigger: [interval, cov]
+        topic: "{{ params.prefix }}/{{ group.device }}/values"
+        qos: 1
+        payload:
+          ts: "{{ now }}"
+          points:
+            - $each: "{{ points }}"
+              $as: p
+              name: "{{ p.externalName }}"
+              value: "{{ p.value }}"
+
+  host:
+    identity:
+      layer: "hpl:minimal:{{ integration.id }}"
+      uuid: {namespace: "f47ac10b-58cc-4372-a567-0e02b2c3d479", algorithm: sha1}
+    inbound:
+      - name: values
+        topic: "{{ params.prefix }}/{device}/values"
+        kind: data
+        foreach: {path: "{{ msg.points }}", as: pt}
+        point:
+          key: "{{ t.device & '/' & pt.name }}"
+          name: "{{ pt.name }}"
+          parent: "{{ t.device }}"
+          value: "{{ pt.value }}"
+          timestamp: "{{ msg.ts }}"
+
+validation:
+  - {rule: numeric, path: "$.points[*].value"}
+
+fixtures:
+  - name: edge-values
+    role: edge
+    route: values
+    context:
+      group: {device: AHU-1}
+      points: [{uuid: "00000000-0000-0000-0000-000000000001", externalName: sat, value: 13.4, ts: 1728400000000}]
+      now: 1728400000000
+    expect:
+      topic: nf/AHU-1/values
+      payload: {ts: 1728400000000, points: [{name: sat, value: 13.4}]}
+      valid: true
+  - name: host-values
+    role: host
+    route: values
+    inbound:
+      topic: nf/AHU-1/values
+      payload: {ts: 1728400000000, points: [{name: sat, value: 13.4}]}
+    expect:
+      points: [{key: AHU-1/sat, name: sat, value: 13.4}]

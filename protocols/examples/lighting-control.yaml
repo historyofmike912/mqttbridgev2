@@ -1,0 +1,134 @@
+# Lighting Control: a template for lighting controllers (one topic per light or zone).
+#
+#  - One retained message per point on {prefix}/{site}/{device}/{point}: {state: 1|0, ts}.
+#    Booleans and on/off values become 1/0; dimming levels (numbers) are sent as they are.
+#  - Commands: {prefix}/{site}/{device}/{point}/set with a JSON value (1, 0, true, "on",
+#    75) or {"state": …}. "on"/"off"/true/false are written as 1/0. null releases the write.
+#  - `commands_enabled` is the kill switch; only writable points are written.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: lighting-control
+  name: Lighting Control
+  version: 1.0.0
+  description: One retained topic per light/zone {prefix}/{site}/{device}/{point} with {state, ts}; commands on …/set.
+  tags: [template, json, lighting]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: lighting
+    pattern: "^[^/+#]+$"
+    required: true
+  - name: site
+    type: string
+    label: Site
+    description: Site level of the topic when the asset table has no `site`.
+    default: site
+    pattern: "^[^/+#]+$"
+  - name: full_every
+    type: duration
+    label: Full update every
+    default: 10m
+  - name: commands_enabled
+    type: boolean
+    label: Allow commands from the broker
+    default: true
+  - name: relinquish_after
+    type: duration
+    label: Release broker writes after
+    description: 0 = keep until the broker sends null or someone changes the light locally.
+    default: 0s
+
+codecs:
+  j: {type: json, nan: drop}
+
+functions:
+  stateOut:
+    params: [v]
+    body: "$type(v) = 'number' ? v : $bool01(v)"
+  stateIn:
+    params: [v]
+    body: "$type(v) = 'number' or v = null ? v : $bool01(v)"
+
+writePolicy:
+  allow: "{{ params.commands_enabled = true and p.writable = true }}"
+  lifetime: "{{ params.relinquish_after > 0 ? params.relinquish_after : 'none' }}"
+  onLocalOverride: yield
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: "{{ params.full_every }}", cov: true, min_interval: 1s}
+      writeback: {}
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'lc'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), $slug(p.name)) }}"
+      group: point
+    outbound:
+      - name: state
+        trigger: [interval, cov]
+        topic: "{{ params.prefix }}/{{ $coalesce(group.asset.site, params.site) }}/{{ group.device }}/{{ points[0].externalName }}"
+        codec: j
+        qos: 1
+        retain: true
+        payload:
+          state: "{{ $stateOut(points[0].value) }}"
+          ts: "{{ $ts(points[0].ts) }}"
+    inbound:
+      - name: set
+        topic: "{{ params.prefix }}/{site}/{device}/{name}/set"
+        codec: j
+        kind: write
+        write:
+          target: "{{ t.name }}"
+          device: "{{ t.device }}"
+          value: "{{ $stateIn($type(msg) = 'object' ? msg.state : msg) }}"
+          relinquish: "{{ ($type(msg) = 'object' ? msg.state : msg) = null }}"
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: state-on
+    role: edge
+    route: state
+    context:
+      group: {device: lc-2, asset: {site: hq}}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e1", externalName: zone-4-lights, value: true, ts: 1728400000000}]
+      now: 1728400000000
+    expect:
+      topic: lighting/hq/lc-2/zone-4-lights
+      payload: {state: 1, ts: "2024-10-08T15:06:40.000Z"}
+      messages: [{retain: true, qos: 1}]
+      valid: true
+  - name: state-dimmer
+    description: A dimming level is sent as a number.
+    role: edge
+    route: state
+    context:
+      group: {device: lc-2}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e2", externalName: zone-4-level, value: 75, ts: 1728400000000}]
+      now: 1728400000000
+    expect:
+      topic: lighting/site/lc-2/zone-4-level
+      payload: {state: 75}
+  - name: set-on
+    role: edge
+    route: set
+    given:
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e1", name: Zone 4, device: lc-2, externalName: zone-4-lights, writable: true}]
+    inbound: {topic: lighting/hq/lc-2/zone-4-lights/set, payload: '"on"'}
+    expect:
+      writes: [{uuid: "00000000-0000-4000-8000-0000000000e1", value: 1}]
+      errors: []
+  - name: set-object-and-release
+    role: edge
+    route: set
+    given:
+      points: [{uuid: "00000000-0000-4000-8000-0000000000e1", name: Zone 4, device: lc-2, externalName: zone-4-lights, writable: true}]
+    inbound: {topic: lighting/hq/lc-2/zone-4-lights/set, payload: {state: null}}
+    expect:
+      writes: [{uuid: "00000000-0000-4000-8000-0000000000e1", relinquish: true}]

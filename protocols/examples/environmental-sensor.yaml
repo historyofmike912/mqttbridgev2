@@ -1,0 +1,116 @@
+# Environmental Sensor readings: a template for room air-quality sensors
+# (temperature, humidity, CO2, PM2.5, TVOC, light, noise).
+#
+#  - One message per sensor on {prefix}/{site}/{floor}/{device}; the floor level is dropped
+#    when the asset table has no `floor`.
+#  - {sensorId, location: {site, floor, room}, time, measurements: {<name>: {value, unit}}}.
+#    Location fields come from the asset table and are left out when empty.
+#  - Values rounded to `decimals`; units as DBO names (degrees_celsius, parts_per_million…).
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: environmental-sensor
+  name: Environmental Sensor readings
+  version: 1.0.0
+  description: Room sensor readings with location {site, floor, room} on {prefix}/{site}/{floor}/{device}; DBO units.
+  tags: [template, json, environment]
+
+parameters:
+  - name: prefix
+    type: string
+    label: Topic prefix
+    default: env
+    pattern: "^[^+#]+$"
+    required: true
+  - name: site
+    type: string
+    label: Site
+    description: Site when the asset table has no `site`.
+    default: site
+    pattern: "^[^/+#]+$"
+  - name: decimals
+    type: integer
+    label: Decimals
+    default: 1
+    minimum: 0
+    maximum: 6
+  - name: full_every
+    type: duration
+    label: Full update every
+    default: 5m
+
+codecs:
+  j: {type: json, nan: drop}
+
+functions:
+  topic:
+    params: []
+    body: "$join($filter([params.prefix, $coalesce(group.asset.site, params.site), $string($coalesce(group.asset.floor, '')), group.device], function($v) { $v != '' }), '/')"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {full_every: "{{ params.full_every }}", cov: true}
+    export:
+      device: "{{ $slug($string($coalesce($attr(p, 'device_id'), $attr(p, 'model.equipRef'), p.parentName, 'sensor'))) }}"
+      name: "{{ $coalesce($lookup(p.map, 'name'), $snake(p.name)) }}"
+      group: device
+    outbound:
+      - name: measurements
+        trigger: [interval, cov]
+        topic: "{{ $topic() }}"
+        codec: j
+        qos: 0          # sensor data is frequent; change to 1 (integration overrides) if every reading matters
+        payload:
+          sensorId: "{{ group.device }}"
+          location:
+            site: "{{ $coalesce(group.asset.site, params.site) }}"
+            floor: "{{ $coalesce(group.asset.floor, '$omit') }}"
+            room: "{{ $coalesce(group.asset.room, '$omit') }}"
+          time: "{{ $ts(now) }}"
+          measurements:
+            $eachMap: "{{ points }}"
+            $as: p
+            $key: "{{ p.externalName }}"
+            $value:
+              value: "{{ $exists($num(p.value)) ? $round($num(p.value), params.decimals) : p.value }}"
+              unit: "{{ $units(p.units, 'dbo') }}"
+
+validation:
+  - {rule: max_bytes, value: 262144}
+
+fixtures:
+  - name: measurements
+    role: edge
+    route: measurements
+    context:
+      group: {device: mts-1005001, asset: {site: hv, floor: "03", room: B2-01}}
+      points:
+        - {uuid: "00000000-0000-4000-8000-0000000000a1", externalName: zone_air_temperature, value: 21.36, units: DEGREES_CELSIUS}
+        - {uuid: "00000000-0000-4000-8000-0000000000a2", externalName: zone_air_humidity, value: 44.21, units: PERCENT_RELATIVE_HUMIDITY}
+        - {uuid: "00000000-0000-4000-8000-0000000000a3", externalName: zone_co2, value: 612, units: PARTS_PER_MILLION}
+      now: 1728400000000
+    expect:
+      topic: env/hv/03/mts-1005001
+      payload:
+        sensorId: mts-1005001
+        location: {site: hv, floor: "03", room: B2-01}
+        time: "2024-10-08T15:06:40.000Z"
+        measurements:
+          zone_air_temperature: {value: 21.4, unit: degrees_celsius}
+          zone_air_humidity: {value: 44.2, unit: percent_relative_humidity}
+          zone_co2: {value: 612, unit: parts_per_million}
+      exact: true
+      valid: true
+  - name: measurements-no-floor
+    description: Without a floor the topic level and the location field are left out.
+    role: edge
+    route: measurements
+    context:
+      group: {device: mts-1005002}
+      points: [{uuid: "00000000-0000-4000-8000-0000000000a4", externalName: zone_air_temperature, value: 20, units: DEGREES_CELSIUS}]
+      now: 1728400000000
+    expect:
+      topic: env/site/mts-1005002
+      payload: {location: {site: site}}

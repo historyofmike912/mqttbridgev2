@@ -1,0 +1,3 @@
+# Packages for the docs site (mkdocs.yml). Pinned: MkDocs 2 is not compatible with Material.
+mkdocs==1.6.1
+mkdocs-material==9.7.7

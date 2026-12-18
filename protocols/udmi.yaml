@@ -1,0 +1,771 @@
+# UDMI 1.5.2 (Universal Device Management Interface).
+#
+#  edge  NF is a UDMI gateway: every modeled equipment instance becomes a
+#        proxied device (/r/{registry}/d/{device}/...). Publishes
+#        events/pointset, state (full document, >= 1 s apart, republished on
+#        connect and after each config), events/system (config logentries),
+#        and optionally a metadata document. Subscribes to config: point
+#        selection, sample_rate_sec / sample_limit_sec, and set_value
+#        writeback through the command service (value_state, state_etag,
+#        set_value_expiry).
+#  host  NF is a UDMI backend: ingests events/pointset and state from devices
+#        into points on the app layer, and turns NF writes on those points
+#        into set_value in a full config document per device (retained),
+#        confirmed by the device's state value_state.
+#
+# Compatibility with NF's built-in UDMI service (gobac src/udmi): host-role
+# point UUIDs (MD5, namespace 6f9619ff-8b86-d011-b42d-00c04fc964ff, key
+# "registry/device/point"), attribute names (udmi_registry, udmi_device_id,
+# udmi_point_name, udmi_units), edge naming (udmi_device_id / equipRef,
+# udmi_point_name / normalized name, udmi_ref / BACnet type:instance) and the
+# writeback command context name ("udmi:<device>") are the same, so a site
+# can move from the service to this app without losing history or adopting
+# twice.
+apiVersion: nf.mqtt/v1
+kind: ProtocolDefinition
+metadata:
+  id: udmi
+  name: UDMI 1.5.2
+  version: 1.0.0
+  description: UDMI 1.5.2 gateway (edge) and backend (host) with config, state, writeback and logentries.
+  homepage: https://github.com/faucetsdn/udmi
+  tags: [udmi, google, digital-buildings]
+
+parameters:
+  - name: registry_id
+    type: string
+    label: Registry ID
+    description: UDMI registry (one per building). Topics are /r/{registry}/d/{device}/...
+    default: ZZ-TRI-FECTA
+    pattern: "^[A-Za-z0-9_-]+$"
+    required: true
+    roles: [edge]
+  - name: device_id
+    type: string
+    label: Gateway device ID
+    description: UDMI device ID of this gateway. Its state carries the system block; its config rates apply to every proxied device. Empty = no gateway state.
+    default: ""
+    roles: [edge]
+  - name: sample_rate_sec
+    type: integer
+    label: Full publish interval (s)
+    description: Maximum seconds between complete pointset publishes until a config sets sample_rate_sec.
+    default: 300
+    minimum: 1
+    maximum: 86400
+    roles: [edge]
+  - name: sample_limit_sec
+    type: integer
+    label: Minimum publish interval (s)
+    description: Minimum seconds between pointset publishes of one device; faster changes are coalesced.
+    default: 10
+    minimum: 0
+    maximum: 86400
+    roles: [edge]
+  - name: hardware_make
+    type: string
+    label: Hardware make
+    default: Normal Software
+    roles: [edge]
+    advanced: true
+  - name: hardware_model
+    type: string
+    label: Hardware model
+    default: Normal Framework
+    roles: [edge]
+    advanced: true
+  - name: serial_no
+    type: string
+    label: Serial number
+    default: unknown
+    roles: [edge]
+    advanced: true
+  - name: firmware
+    type: string
+    label: Firmware version
+    default: unknown
+    roles: [edge]
+    advanced: true
+  - name: publish_metadata
+    type: boolean
+    label: Publish metadata
+    description: Also publish a metadata document per device on .../metadata (not a standard UDMI device topic).
+    default: false
+    roles: [edge]
+    advanced: true
+  - name: writeback_enabled
+    type: boolean
+    label: Enable writes
+    description: Allow the backend to write points through config set_value. Off also releases the writes still held when the integration restarts.
+    default: false
+    roles: [edge]
+  - name: write_priority
+    type: integer
+    label: Write priority
+    default: 10
+    minimum: 1
+    maximum: 16
+    roles: [edge]
+  - name: write_lifetime
+    type: duration
+    label: Write lifetime
+    description: How long a write stays active when the config has no set_value_expiry (0 = until relinquished).
+    default: 5m
+    roles: [edge]
+  - name: ingest_registry
+    type: string
+    label: Ingest registry filter
+    description: Only ingest devices of this registry. Empty ingests every registry on the broker.
+    default: ""
+    roles: [host]
+  - name: exclude_registry
+    type: string
+    label: Exclude registry
+    description: Never ingest this registry (e.g. the registry an edge integration on the same broker publishes).
+    default: ""
+    roles: [host]
+    advanced: true
+  - name: writable
+    type: boolean
+    label: Ingested points are writable
+    description: Mark ingested points writable so NF writes become config set_value.
+    default: true
+    roles: [host]
+  - name: prune_missing
+    type: boolean
+    label: Prune missing points
+    description: Mark points stale when a complete (non-partial) pointset no longer contains them.
+    default: false
+    roles: [host]
+    advanced: true
+
+connection:
+  protocolVersions: ["3.1.1", "5"]
+  maxQos: 2
+
+codecs:
+  j: {type: json, nan: drop}
+  t: {type: text}
+
+functions:
+  deviceId:
+    params: [s]
+    body: "$exists(s) and $string(s) != '' ? $replace($replace($trim($string(s)), /[^A-Za-z0-9_]+/, '-'), /^[-_]+|[-_]+$/, '')"
+  pointName:
+    params: [s]
+    body: "($n := $replace($replace($lowercase($trim($string(s))), /[^a-z0-9]+/, '_'), /^_+|_+$/, ''); $n != '' ? ($contains($n, /^[0-9]/) ? 'p_' & $n : $n))"
+  udmiRef:
+    params: [pt]
+    body: >-
+      (
+        $r := $attr(pt, 'udmi_ref');
+        $t := $attr(pt, 'type');
+        $oid := $string($attr(pt, 'object_id'));
+        $ab := $t ? $join($map($filter($split($uppercase($string($t)), '_'), function($v, $i) { $i > 0 and $v != '' }), function($v) { $substring($v, 0, 1) }), '')
+          : ($contains($oid, '.') ? $uppercase($substringBefore($oid, '.'))
+          : $lookup({'0': 'AI', '1': 'AO', '2': 'AV', '3': 'BI', '4': 'BO', '5': 'BV', '13': 'MSI', '14': 'MSO', '19': 'MSV'}, $string($attr(pt, 'object_type'))));
+        $inst := $attr(pt, 'instance') ? $string($attr(pt, 'instance')) : ($contains($oid, '.') ? $substringAfter($oid, '.'));
+        $r ? $r : (($ab in ['AI', 'AO', 'AV', 'BI', 'BO', 'BV', 'MSI', 'MSO', 'MSV']) and $inst ? $ab & ':' & $inst & '#present_value')
+      )
+  writableFlag:
+    params: [pt]
+    body: "$attr(pt, 'udmi_writable') ? $lowercase($trim($string($attr(pt, 'udmi_writable')))) = 'true' : pt.writable = true"
+
+# Edge-role writeback (config set_value). Integration and per-point
+# policies merge over this.
+writePolicy:
+  # (writePolicy templates do not see the definition's functions; keep this inline)
+  # The kill switch: off refuses every write and, when the integration (re)starts, releases the
+  # writes it still holds.
+  enabled: "{{ params.writeback_enabled = true }}"
+  allow: "{{ params.writeback_enabled = true and ($attr(p, 'udmi_writable') ? $lowercase($trim($string($attr(p, 'udmi_writable')))) = 'true' : p.writable = true) }}"
+  priority: "{{ params.write_priority }}"
+  context: device
+  contextName: "udmi:{{ group.device }}"
+  lifetime: "{{ msg.pointset.set_value_expiry ? msg.pointset.set_value_expiry : (params.write_lifetime > 0 ? params.write_lifetime : 'none') }}"
+  extendOnWrite: true
+  onConflict: hold
+  onLocalOverride: hold
+  relinquish: [onNull, onAbsent]
+  dedupe: true
+  confirm: "point_error_window:6s"
+
+roles:
+  edge:
+    behaviors:
+      scheduler:
+        defaults: {cov: true, partial: true}
+      pinned_names: {}
+      writeback:
+        fullDocument: [config]
+      config_apply:
+        routes: [config]
+        gateway: "{{ params.device_id }}"
+        rateRoutes: [pointset]
+        defaults: {sample_rate_sec: "{{ params.sample_rate_sec }}", sample_limit_sec: "{{ params.sample_limit_sec }}"}
+        logRoute: system
+        stateRoute: state
+      document:
+        documents:
+          state:
+            route: state
+            minInterval: 1s
+            onConnect: true
+            on:
+              config.applied: "{{ event.gateway ? '' : event.device }}"
+              writeback.state: "{{ event.device }}"
+          gateway_state:
+            route: gateway_state
+            minInterval: 1s
+            onConnect: true
+            on:
+              config.applied: "{{ event.gateway ? integration.id : '' }}"
+    export:
+      select: {layer: model, query: {field: {property: equipRef, exists: true}}}
+      device: "{{ $deviceId($coalesce($attr(p, 'udmi_device_id'), $attr(p, 'model.equipRef'), $attr(p, 'equipRef'))) }}"
+      name: "{{ $coalesce(p.map.name, $trim($string($attr(p, 'udmi_point_name'))), $pointName(p.name)) }}"
+      group: device
+      collisions: withhold
+      pin: true
+    outbound:
+      - name: pointset
+        description: events/pointset. Complete every sample_rate_sec, partial (COV) at most every sample_limit_sec. Only points selected by the device's config.
+        trigger: [interval, cov]
+        topic: "/r/{{ params.registry_id }}/d/{{ group.device }}/events/pointset"
+        codec: j
+        qos: 1
+        payload:
+          version: "1.5.2"
+          timestamp: "{{ $ts(now) }}"
+          partial_update: "{{ partial ? true : '$omit' }}"
+          points:
+            $eachMap: "{{ points }}"
+            $as: p
+            $if: "{{ $udmiSelected(group.device, p.externalName) and $exists(p.value) and p.value != null }}"
+            $key: "{{ p.externalName }}"
+            $value:
+              present_value: "{{ p.value }}"
+      - name: state
+        description: Full state document of a proxied device (document behavior decides when).
+        trigger: ["event:udmi.state"]
+        topic: "/r/{{ params.registry_id }}/d/{{ group.device }}/state"
+        codec: j
+        qos: 1
+        payload:
+          version: "1.5.2"
+          timestamp: "{{ $ts(now) }}"
+          system:
+            hardware: {make: "{{ params.hardware_make }}", model: "{{ params.hardware_model }}"}
+            software: {firmware: "{{ params.firmware }}"}
+            serial_no: "{{ params.serial_no }}"
+            last_config: "{{ $ts($coalesce($udmiLastConfig(group.device), 0)) }}"
+            operation:
+              operational: "{{ $count(points) = 0 or $count(points[quality = 1]) > 0 }}"
+              last_start: "{{ $ts(session.started) }}"
+          pointset:
+            state_etag: "{{ $wbEtag(group.device) }}"
+            points:
+              $merge:
+                - "{{ $udmiExtraneous(group.device) }}"
+                - $eachMap: "{{ points }}"
+                  $as: p
+                  $if: "{{ $udmiSelected(group.device, p.externalName) }}"
+                  $key: "{{ p.externalName }}"
+                  $value:
+                    units: "{{ $units(p.units, 'udmi') }}"
+                    value_state: "{{ $coalesce($udmiPointStatus(group.device, p.externalName).value_state, $wbValueState(group.device, p.externalName)) }}"
+                    status: "{{ $coalesce($udmiPointStatus(group.device, p.externalName).status, $wbStatus(group.device, p.externalName)) }}"
+      - name: gateway_state
+        description: State of the gateway device itself (system block only).
+        trigger: ["event:udmi.gateway_state"]
+        group: integration
+        when: "{{ params.device_id != '' }}"
+        topic: "/r/{{ params.registry_id }}/d/{{ params.device_id }}/state"
+        codec: j
+        qos: 1
+        payload:
+          version: "1.5.2"
+          timestamp: "{{ $ts(now) }}"
+          system:
+            hardware: {make: "{{ params.hardware_make }}", model: "{{ params.hardware_model }}"}
+            software: {firmware: "{{ params.firmware }}"}
+            serial_no: "{{ params.serial_no }}"
+            last_config: "{{ $ts($coalesce($udmiLastConfig(params.device_id), 0)) }}"
+            operation:
+              operational: true
+              last_start: "{{ $ts(session.started) }}"
+      - name: system
+        description: events/system with config logentries (config_apply publishes it, filtered by min_loglevel).
+        trigger: ["event:udmi.system"]
+        topic: "/r/{{ params.registry_id }}/d/{{ group.device }}/events/system"
+        codec: j
+        qos: 1
+        payload:
+          version: "1.5.2"
+          timestamp: "{{ $ts(now) }}"
+          last_config: "{{ $udmiLastConfig(group.device) ? $ts($udmiLastConfig(group.device)) : '$omit' }}"
+          logentries: "{{ event.logentries }}"
+      - name: metadata
+        description: Optional metadata document (units, ref, writable) per device.
+        trigger: [interval]
+        when: "{{ params.publish_metadata = true }}"
+        topic: "/r/{{ params.registry_id }}/d/{{ group.device }}/metadata"
+        codec: j
+        qos: 1
+        payload:
+          version: "1.5.2"
+          timestamp: "{{ $ts(now) }}"
+          system:
+            name: "{{ group.device }}"
+          pointset:
+            points:
+              $eachMap: "{{ points }}"
+              $as: p
+              $key: "{{ p.externalName }}"
+              $value:
+                units: "{{ $units(p.units, 'udmi') }}"
+                ref: "{{ $udmiRef(p) }}"
+                writable: "{{ $writableFlag(p) }}"
+    inbound:
+      - name: config
+        description: Full desired-state config per device. config_apply parses it (keeping the last good one), adopts rates and the point selection, checks state_etag; set_value goes to writeback.
+        topic: "/r/{{ params.registry_id }}/d/{device}/config"
+        codec: t
+        qos: 1
+        kind: [config, write]
+        foreach: {path: "{{ msg.pointset.points }}", as: [k, pc]}
+        write:
+          target: "{{ k }}"
+          device: "{{ t.device }}"
+          value: "{{ pc.set_value }}"
+
+  host:
+    behaviors:
+      outbound_writes: {}
+      document:
+        documents:
+          config:
+            topic: "/r/{{ point.attrs.udmi_registry }}/d/{{ point.attrs.udmi_device_id }}/config"
+            codec: j
+            qos: 1
+            retain: true
+            minInterval: 0s
+            onConnect: true
+            stamp:
+              version: "1.5.2"
+              timestamp: "{{ $ts(now) }}"
+    identity:
+      layer: "hpl:udmi:1"
+      uuid: {namespace: "6f9619ff-8b86-d011-b42d-00c04fc964ff", algorithm: md5}
+    inbound:
+      - name: pointset
+        description: Device telemetry → point values (point key registry/device/point, MD5 uuid as in src/udmi).
+        topic: "/r/{registry}/d/{device}/events/pointset"
+        codec: j
+        qos: 1
+        kind: data
+        when: "{{ (params.ingest_registry = '' or t.registry = params.ingest_registry) and t.registry != params.exclude_registry and $not(params.prune_missing = true and $not(msg.partial_update = true)) }}"
+        foreach: {path: "{{ msg.points }}", as: [k, pv], where: "{{ pv != null }}"}
+        point:
+          key: "{{ t.registry & '/' & t.device & '/' & k }}"
+          name: "{{ t.device & '/' & k }}"
+          parent: "{{ t.device }}"
+          attrs: {udmi_registry: "{{ t.registry }}", udmi_device_id: "{{ t.device }}", udmi_point_name: "{{ k }}"}
+          writable: "{{ params.writable }}"
+          value: "{{ pv.present_value }}"
+          timestamp: "{{ msg.timestamp }}"
+          membership: merge
+      - name: pointset_full
+        description: Same as pointset, for complete pointsets when prune_missing is set; points no longer present are marked stale.
+        topic: "/r/{registry}/d/{device}/events/pointset"
+        codec: j
+        qos: 1
+        kind: data
+        when: "{{ (params.ingest_registry = '' or t.registry = params.ingest_registry) and t.registry != params.exclude_registry and params.prune_missing = true and $not(msg.partial_update = true) }}"
+        foreach: {path: "{{ msg.points }}", as: [k, pv], where: "{{ pv != null }}"}
+        point:
+          key: "{{ t.registry & '/' & t.device & '/' & k }}"
+          name: "{{ t.device & '/' & k }}"
+          parent: "{{ t.device }}"
+          attrs: {udmi_registry: "{{ t.registry }}", udmi_device_id: "{{ t.device }}", udmi_point_name: "{{ k }}"}
+          writable: "{{ params.writable }}"
+          value: "{{ pv.present_value }}"
+          timestamp: "{{ msg.timestamp }}"
+          membership: replace
+      - name: state
+        description: Device state → point units (udmi_units and the NF units enum).
+        topic: "/r/{registry}/d/{device}/state"
+        codec: j
+        qos: 1
+        kind: metadata
+        when: "{{ (params.ingest_registry = '' or t.registry = params.ingest_registry) and t.registry != params.exclude_registry }}"
+        foreach: {path: "{{ msg.pointset.points }}", as: [k, ps], where: "{{ $exists(ps.units) and ps.units != '' }}"}
+        point:
+          key: "{{ t.registry & '/' & t.device & '/' & k }}"
+          name: "{{ t.device & '/' & k }}"
+          parent: "{{ t.device }}"
+          attrs: {udmi_registry: "{{ t.registry }}", udmi_device_id: "{{ t.device }}", udmi_point_name: "{{ k }}", udmi_units: "{{ ps.units }}"}
+          units: "{{ $unitsFrom(ps.units, 'udmi') }}"
+          writable: "{{ params.writable }}"
+      - name: state_ack
+        description: value_state in device state confirms (applied) or fails (invalid, failure, overridden) set_value writes.
+        topic: "/r/{registry}/d/{device}/state"
+        codec: j
+        qos: 1
+        kind: ack
+        when: "{{ (params.ingest_registry = '' or t.registry = params.ingest_registry) and t.registry != params.exclude_registry }}"
+        foreach: {path: "{{ msg.pointset.points }}", as: [k, ps], where: "{{ $exists(ps.value_state) }}"}
+        event:
+          name: write.ack
+          data:
+            uuid: "{{ $md5uuid('6f9619ff-8b86-d011-b42d-00c04fc964ff', t.registry & '/' & t.device & '/' & k) }}"
+            value_state: "{{ ps.value_state }}"
+            message: "{{ ps.status.message }}"
+            last_config: "{{ msg.system.last_config }}"
+    writes:
+      group: "{{ w.point.attrs.udmi_registry & '/' & w.point.attrs.udmi_device_id }}"
+      document: config
+      patch:
+        pointset:
+          set_value_expiry: "{{ writes[0].command.expiresAt ? $ts(writes[0].command.expiresAt) : '$delete' }}"
+          points:
+            $eachMap: "{{ writes }}"
+            $as: w
+            $key: "{{ w.point.attrs.udmi_point_name }}"
+            $value:
+              set_value: "{{ w.relinquish ? '$delete' : w.value }}"
+      confirm: {mode: ack_field, timeout: 30s}
+
+validation:
+  - {rule: json_schema, schema: "udmi/1.5.2/events_pointset.json", routes: [pointset]}
+  - {rule: json_schema, schema: "udmi/1.5.2/state.json", routes: [state, gateway_state]}
+  - {rule: json_schema, schema: "udmi/1.5.2/events_system.json", routes: [system]}
+  - {rule: json_schema, schema: "udmi/1.5.2/metadata.json", routes: [metadata]}
+
+fixtures:
+  # ------------------------------------------------------------------ edge
+  - name: edge-pointset
+    role: edge
+    route: pointset
+    params: {registry_id: ZZ-TEST}
+    context:
+      group: {device: AHU-1}
+      points:
+        - {uuid: "00000000-0000-4000-8000-000000000001", externalName: supply_air_temperature_sensor, value: 13.4, ts: 1728400000000, units: DEGREES_CELSIUS}
+        - {uuid: "00000000-0000-4000-8000-000000000002", externalName: supply_fan_run_status, value: true, ts: 1728400000000}
+        - {uuid: "00000000-0000-4000-8000-000000000003", externalName: never_read, value: null}
+      now: 1728400000000
+    expect:
+      topic: /r/ZZ-TEST/d/AHU-1/events/pointset
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        points:
+          supply_air_temperature_sensor: {present_value: 13.4}
+          supply_fan_run_status: {present_value: true}
+      exact: true
+      valid: true
+  - name: edge-pointset-partial-selected
+    description: A COV publish is partial; points outside the config's selection are left out.
+    role: edge
+    route: pointset
+    params: {registry_id: ZZ-TEST}
+    given:
+      config_apply: {devices: {AHU-1: {last_config: "2024-10-08T15:00:00.000Z", points: [supply_air_temperature_sensor], statuses: {}}}}
+    context:
+      group: {device: AHU-1}
+      trigger: cov
+      partial: true
+      points:
+        - {uuid: "00000000-0000-4000-8000-000000000001", externalName: supply_air_temperature_sensor, value: 13.5, ts: 1728400000000}
+        - {uuid: "00000000-0000-4000-8000-000000000002", externalName: supply_fan_run_status, value: false, ts: 1728400000000}
+      now: 1728400001000
+    expect:
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:41.000Z"
+        partial_update: true
+        points: {supply_air_temperature_sensor: {present_value: 13.5}}
+      exact: true
+      valid: true
+  - name: edge-state
+    role: edge
+    route: state
+    params: {registry_id: ZZ-TEST, serial_no: NF-0001, firmware: "3.10.9"}
+    given:
+      config_apply:
+        devices:
+          AHU-1:
+            last_config: "2024-10-08T15:00:00.000Z"
+            points: null
+            statuses:
+              bogus_point: {status: {message: "point bogus_point is not present on this device", category: pointset.point.invalid, timestamp: "2024-10-08T15:00:00.000Z", level: 500}}
+    context:
+      group: {device: AHU-1}
+      points:
+        - {uuid: "00000000-0000-4000-8000-000000000001", externalName: supply_air_temperature_sensor, value: 13.4, units: DEGREES_CELSIUS, quality: 1}
+        - {uuid: "00000000-0000-4000-8000-000000000004", externalName: supply_air_temperature_setpoint, value: 13, units: DEGREES_CELSIUS, quality: 1, writable: true}
+      now: 1728400000000
+    expect:
+      topic: /r/ZZ-TEST/d/AHU-1/state
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        system:
+          hardware: {make: Normal Software, model: Normal Framework}
+          software: {firmware: "3.10.9"}
+          serial_no: NF-0001
+          last_config: "2024-10-08T15:00:00.000Z"
+          operation: {operational: true}
+        pointset:
+          state_etag: "00000000"
+          points:
+            supply_air_temperature_sensor: {units: Degrees-Celsius}
+            supply_air_temperature_setpoint: {units: Degrees-Celsius}
+            bogus_point: {status: {category: pointset.point.invalid, level: 500}}
+      valid: true
+  - name: edge-state-unconfigured
+    description: Before any config, last_config is the epoch.
+    role: edge
+    route: state
+    params: {registry_id: ZZ-TEST}
+    context:
+      group: {device: AHU-2}
+      points: [{uuid: "00000000-0000-4000-8000-000000000005", externalName: zone_air_temperature_sensor, value: 21, units: DEGREES_FAHRENHEIT, quality: 0}]
+      now: 1728400000000
+    expect:
+      payload:
+        system: {last_config: "1970-01-01T00:00:00.000Z", operation: {operational: false}}
+        pointset: {points: {zone_air_temperature_sensor: {units: Degrees-Fahrenheit}}}
+      valid: true
+  - name: edge-gateway-state
+    role: edge
+    route: gateway_state
+    params: {registry_id: ZZ-TEST, device_id: GAT-1}
+    given:
+      config_apply: {devices: {GAT-1: {last_config: "2024-10-08T14:00:00.000Z", points: null, statuses: {}}}}
+    context:
+      group: {key: fixture}
+      points: []
+      now: 1728400000000
+    expect:
+      topic: /r/ZZ-TEST/d/GAT-1/state
+      payload:
+        system: {last_config: "2024-10-08T14:00:00.000Z", operation: {operational: true}}
+      valid: true
+  - name: edge-system-logentries
+    role: edge
+    route: system
+    params: {registry_id: ZZ-TEST}
+    given:
+      config_apply: {devices: {AHU-1: {last_config: "2024-10-08T15:00:00.000Z", points: null, statuses: {}}}}
+    context:
+      group: {device: AHU-1}
+      trigger: event
+      event:
+        device: AHU-1
+        logentries:
+          - {message: applied config, category: system.config.apply, timestamp: "2024-10-08T15:06:40.000Z", level: 300}
+      now: 1728400000000
+    expect:
+      topic: /r/ZZ-TEST/d/AHU-1/events/system
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        last_config: "2024-10-08T15:00:00.000Z"
+        logentries: [{message: applied config, category: system.config.apply, level: 300}]
+      valid: true
+  - name: edge-metadata
+    role: edge
+    route: metadata
+    params: {registry_id: ZZ-TEST, publish_metadata: true}
+    context:
+      group: {device: AHU-1}
+      points:
+        - {uuid: "00000000-0000-4000-8000-000000000001", externalName: supply_air_temperature_sensor, units: DEGREES_CELSIUS, attrs: {type: OBJECT_ANALOG_INPUT, instance: "3"}}
+        - {uuid: "00000000-0000-4000-8000-000000000004", externalName: supply_air_temperature_setpoint, units: DEGREES_CELSIUS, writable: true, attrs: {object_id: "av.12"}}
+        - {uuid: "00000000-0000-4000-8000-000000000006", externalName: mode_command, attrs: {udmi_ref: "MSV:4#present_value", udmi_writable: "true"}}
+      now: 1728400000000
+    expect:
+      topic: /r/ZZ-TEST/d/AHU-1/metadata
+      payload:
+        system: {name: AHU-1}
+        pointset:
+          points:
+            supply_air_temperature_sensor: {units: Degrees-Celsius, ref: "AI:3#present_value", writable: false}
+            supply_air_temperature_setpoint: {units: Degrees-Celsius, ref: "AV:12#present_value", writable: true}
+            mode_command: {ref: "MSV:4#present_value", writable: true}
+      valid: true
+  - name: edge-metadata-disabled
+    role: edge
+    route: metadata
+    params: {registry_id: ZZ-TEST}
+    context:
+      group: {device: AHU-1}
+      points: [{uuid: "00000000-0000-4000-8000-000000000001", externalName: supply_air_temperature_sensor}]
+    expect:
+      count: 0
+  - name: edge-config-rates-and-selection
+    description: A config without set_value adopts rates and the point selection; the apply logentry and a fresh state are published.
+    role: edge
+    route: config
+    params: {registry_id: ZZ-TEST}
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/config
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:00:00.000Z"
+        system: {min_loglevel: 300}
+        pointset:
+          sample_rate_sec: 60
+          sample_limit_sec: 5
+          points: {supply_air_temperature_sensor: {}}
+    expect:
+      writes: []
+      errors: []
+      publishes:
+        - topic: /r/ZZ-TEST/d/AHU-1/events/system
+          payload:
+            last_config: "2024-10-08T15:00:00.000Z"
+            logentries: [{category: system.config.apply, level: 300, message: applied config}]
+        - topic: /r/ZZ-TEST/d/AHU-1/state
+          payload: {system: {last_config: "2024-10-08T15:00:00.000Z"}}
+  - name: edge-config-parse-error
+    description: An unparseable config is logged at ERROR and dropped; the previous config is kept.
+    role: edge
+    route: config
+    params: {registry_id: ZZ-TEST}
+    given:
+      config_apply: {devices: {AHU-1: {last_config: "2024-10-08T14:00:00.000Z", points: null, statuses: {}}}}
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/config
+      payload: "{\"version\": \"1.5.2\", \"timestamp\": "
+    expect:
+      writes: []
+      errors: []
+      publishes:
+        - topic: /r/ZZ-TEST/d/AHU-1/events/system
+          payload:
+            last_config: "2024-10-08T14:00:00.000Z"
+            logentries: [{category: system.config.parse, level: 500}]
+  - name: edge-config-etag-mismatch
+    description: A config whose state_etag does not match the last published state writes nothing (and relinquishes nothing).
+    role: edge
+    route: config
+    params: {registry_id: ZZ-TEST, writeback_enabled: true}
+    given:
+      config_apply: {devices: {AHU-1: {last_config: "2024-10-08T14:00:00.000Z", points: null, statuses: {}, etag: "aaaa0000"}}}
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/config
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:00:00.000Z"
+        pointset:
+          state_etag: "bbbb1111"
+          points: {supply_air_temperature_setpoint: {set_value: 20}}
+    expect:
+      writes: []
+      errors: []
+      publishes:
+        - topic: /r/ZZ-TEST/d/AHU-1/events/system
+          payload:
+            logentries:
+              - {category: system.config.apply, level: 400, message: "state_etag mismatch (config bbbb1111, current aaaa0000)"}
+              - {category: system.config.apply, level: 300}
+
+  # ------------------------------------------------------------------ host
+  - name: host-pointset
+    role: host
+    route: pointset
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/events/pointset
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        points:
+          supply_air_temperature_sensor: {present_value: 13.4}
+    expect:
+      points:
+        - key: ZZ-TEST/AHU-1/supply_air_temperature_sensor
+          uuid: 6ff5a4ab-7f64-3285-bced-339de008b95c
+          name: AHU-1/supply_air_temperature_sensor
+          parent: AHU-1
+          value: 13.4
+          ts: 1728400000000
+          writable: true
+          attrs: {udmi_registry: ZZ-TEST, udmi_device_id: AHU-1, udmi_point_name: supply_air_temperature_sensor, protocolLayer: "hpl:udmi:1"}
+  - name: host-pointset-full-prune
+    role: host
+    route: pointset_full
+    params: {prune_missing: true}
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/events/pointset
+      payload: {version: "1.5.2", timestamp: "2024-10-08T15:06:40.000Z", points: {supply_air_temperature_sensor: {present_value: 13.4}}}
+    expect:
+      points: [{key: ZZ-TEST/AHU-1/supply_air_temperature_sensor, value: 13.4}]
+  - name: host-state-units
+    role: host
+    route: state
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/state
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        system: {hardware: {make: Acme, model: X}, software: {}, serial_no: "1", last_config: "2024-10-08T15:00:00.000Z", operation: {operational: true}}
+        pointset:
+          points:
+            supply_air_temperature_sensor: {units: Degrees-Celsius}
+            supply_air_temperature_setpoint: {units: Degrees-Celsius, value_state: applied}
+    expect:
+      points:
+        - {uuid: 6ff5a4ab-7f64-3285-bced-339de008b95c, units: DEGREES_CELSIUS, attrs: {udmi_units: Degrees-Celsius}}
+        - {uuid: 29483e72-ce75-3736-87c5-3a3131d5cb72, units: DEGREES_CELSIUS}
+  - name: host-state-ack
+    role: host
+    route: state_ack
+    inbound:
+      topic: /r/ZZ-TEST/d/AHU-1/state
+      payload:
+        version: "1.5.2"
+        timestamp: "2024-10-08T15:06:40.000Z"
+        system: {hardware: {make: Acme, model: X}, software: {}, serial_no: "1", last_config: "2024-10-08T15:00:00.000Z", operation: {operational: true}}
+        pointset:
+          points:
+            supply_air_temperature_sensor: {units: Degrees-Celsius}
+            supply_air_temperature_setpoint: {units: Degrees-Celsius, value_state: applied}
+    expect:
+      events:
+        - name: write.ack
+          data: {uuid: 29483e72-ce75-3736-87c5-3a3131d5cb72, value_state: applied, last_config: "2024-10-08T15:00:00.000Z"}
+  - name: host-write-relinquish
+    description: An NF relinquish of an ingested point removes its set_value from the device's full config document, which is republished whole (retained).
+    role: host
+    given:
+      document:
+        config:
+          ZZ-TEST/AHU-1:
+            topic: /r/ZZ-TEST/d/AHU-1/config
+            device: AHU-1
+            doc:
+              pointset:
+                points:
+                  supply_air_temperature_setpoint: {set_value: 20}
+                  supply_fan_speed_command: {set_value: 80}
+    driverWrites:
+      - point:
+          uuid: 29483e72-ce75-3736-87c5-3a3131d5cb72
+          attrs: {udmi_registry: ZZ-TEST, udmi_device_id: AHU-1, udmi_point_name: supply_air_temperature_setpoint}
+        value: null
+    expect:
+      errors: []
+      publishes:
+        - topic: /r/ZZ-TEST/d/AHU-1/config
+          retain: true
+          qos: 1
+          payload:
+            version: "1.5.2"
+            timestamp: "2024-10-08T15:06:40.000Z"
+            pointset:
+              points:
+                supply_air_temperature_setpoint: {}
+                supply_fan_speed_command: {set_value: 80}

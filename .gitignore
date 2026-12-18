@@ -1,0 +1,12 @@
+node_modules/
+coverage/
+*.log
+.DS_Store
+# runtime state written on the NF site; survives app upgrades because it is untracked
+local/*
+!local/.gitkeep
+test/certs/generated/
+.npm/
+site/
+# point dumps taken from an NF site while developing (site data; keep them out of git)
+/nf-*.json

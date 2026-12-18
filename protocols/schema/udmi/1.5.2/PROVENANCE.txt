@@ -1,0 +1,10 @@
+UDMI 1.5.2 JSON Schemas, verbatim.
+
+Source: https://github.com/faucetsdn/udmi  schema/*.json
+Commit: 39a92f2d4ed4a146c19c57778f926fc4e65d0b60
+Copied from gobac src/udmi/testdata/schema (same upstream commit).
+
+The files are draft-07 and reference each other as "file:<name>.json".
+lib/protocol/rules.js loads every file in this directory into one ajv
+instance with id "file:<name>.json", so those $refs resolve unchanged.
+Do not edit these files; re-copy from a pinned upstream tag to update.
