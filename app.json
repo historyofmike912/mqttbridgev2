@@ -1,0 +1,128 @@
+{
+  "name": "MQTT Bridge",
+  "description": "Template-driven MQTT integration: ingest and export Normal points over Sparkplug B, UDMI and custom JSON protocols, with writes in both directions through the command service.",
+  "runtime": "RUNTIME_NODE_JS",
+  "minNfVersion": "3.10.9-0",
+  "layer": {
+    "name": "mqtt",
+    "description": "Points ingested by MQTT Bridge host-role integrations",
+    "indexed": true,
+    "structuredComponents": [
+      {
+        "name": "integration",
+        "type": "TAG"
+      },
+      {
+        "name": "device",
+        "type": "TAG"
+      },
+      {
+        "name": "topic",
+        "type": "TEXT"
+      },
+      {
+        "name": "point",
+        "type": "TEXT"
+      }
+    ],
+    "defaultDisplayAttrs": [
+      "integration",
+      "device",
+      "point"
+    ],
+    "defaultGroupingAttrs": [
+      "integration",
+      "device"
+    ],
+    "driver": {
+      "url": {
+        "write": "http://127.0.0.1:47071/driver/write",
+        "read": "http://127.0.0.1:47071/driver/read",
+        "status": "http://127.0.0.1:47071/driver/status"
+      },
+      "concurrency": 4
+    }
+  },
+  "auth": {
+    "apiKey": {
+      "scopes": [
+        "normalgw.hpl.v1.readonly",
+        "normalgw.hpl.v1.readwrite",
+        "normalgw.hpl.v2.readonly",
+        "normalgw.hpl.v2.readwrite",
+        "normalgw.bacnet.v1.readonly",
+        "normalgw.bacnet.v1.readwrite",
+        "normalgw.bacnet.v2.readonly",
+        "normalgw.bacnet.v2.readwrite",
+        "normalgw.modbus.v1.readonly",
+        "normalgw.modbus.v1.readwrite",
+        "normalgw.fox.v1.readonly",
+        "normalgw.fox.v1.readwrite",
+        "normalgw.automation.v1.readonly",
+        "normalgw.automation.v1.readwrite",
+        "normalgw.ontology.v1.readonly",
+        "normalgw.ontology.v1.readwrite",
+        "normalgw.platform.v1.readonly",
+        "normalgw.platform.v1.readwrite"
+      ]
+    }
+  },
+  "options": [
+    {
+      "name": "enabled",
+      "description": "Run the MQTT engine. Turn off to stop all integrations.",
+      "optionType": "TYPE_BOOLEAN",
+      "defaultValue": {
+        "boolean": true
+      }
+    },
+    {
+      "name": "logLevel",
+      "description": "Engine log level",
+      "optionType": "TYPE_STRING",
+      "choices": [
+        {
+          "string": "debug"
+        },
+        {
+          "string": "info"
+        },
+        {
+          "string": "warn"
+        },
+        {
+          "string": "error"
+        }
+      ],
+      "defaultValue": {
+        "string": "info"
+      }
+    },
+    {
+      "name": "adminPort",
+      "description": "Localhost port of the engine's driver and admin API. Must match the port in the layer driver URL in app.json (47071); change both together.",
+      "optionType": "TYPE_SIGNED",
+      "defaultValue": {
+        "signed": 47071
+      },
+      "validators": [
+        {
+          "signedValidator": {
+            "minValue": 1024,
+            "maxValue": 65535
+          }
+        }
+      ]
+    },
+    {
+      "name": "siteId",
+      "description": "Site id for templates ({{ site.id }}, e.g. in MQTT client ids). Default: NF_SITE_ID, the balena device uuid, or the hostname.",
+      "optionType": "TYPE_STRING"
+    },
+    {
+      "name": "siteName",
+      "description": "Site name for templates ({{ site.name }}). Default: NF_SITE_NAME, the balena device name, or the hostname.",
+      "optionType": "TYPE_STRING"
+    }
+  ]
+}

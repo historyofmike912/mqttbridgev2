@@ -1,0 +1,16 @@
+Copyright (c) 2026 Normal Software, Inc. All rights reserved.
+
+This software and its documentation are proprietary and confidential to
+Normal Software, Inc. No license, express or implied, is granted to use,
+copy, modify, merge, publish, distribute, sublicense or sell copies of this
+software, in whole or in part, except under a separate written agreement
+with Normal Software, Inc.
+
+Third-party components included in or used by this software (including the
+vendored Eclipse Tahu Sparkplug B protobuf definition and the UDMI JSON
+schemas under protocols/schema/udmi/) remain subject to their own licenses;
+see the notices in those files.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

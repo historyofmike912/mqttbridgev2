@@ -1,0 +1,45 @@
+{
+  "name": "nf-mqtt-bridge",
+  "version": "0.1.0",
+  "description": "Generic, template-driven MQTT integration for Normal Framework: Sparkplug B, UDMI and custom protocols.",
+  "type": "commonjs",
+  "main": "lib/index.js",
+  "bin": {
+    "nf-mqtt-bridge": "bin/nf-mqtt-bridge.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "vitest run test/unit test/conformance",
+    "test:unit": "vitest run test/unit",
+    "test:conformance": "vitest run test/conformance",
+    "test:integration": "vitest run test/integration",
+    "test:e2e": "vitest run test/e2e",
+    "test:all": "vitest run",
+    "validate": "node bin/nf-mqtt-bridge.js validate protocols",
+    "lint": "npm run check:syntax",
+    "fixtures": "node bin/nf-mqtt-bridge.js fixtures protocols/",
+    "test:e2e:live": "vitest run test/e2e/live.test.js",
+    "e2e:up": "docker compose -f test/e2e/docker-compose.yml up -d",
+    "e2e:down": "docker compose -f test/e2e/docker-compose.yml down -v",
+    "check:syntax": "find lib hooks bin -name '*.js' -print0 | xargs -0 -n1 node --check"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "aws4": "^1.13.2",
+    "jsonata": "^2.0.6",
+    "mqtt": "^5.16.0",
+    "papaparse": "^5.4.1",
+    "protobufjs": "^7.4.0",
+    "yaml": "^2.6.1"
+  },
+  "devDependencies": {
+    "aedes": "^1.2.0",
+    "testcontainers": "^10.16.0",
+    "vitest": "^3.2.4"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

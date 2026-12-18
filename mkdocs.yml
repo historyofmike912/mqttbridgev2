@@ -1,0 +1,41 @@
+# Docs site: `mkdocs serve` to preview (http://127.0.0.1:8000), `mkdocs build --strict` to build
+# into site/. CI builds it on every push (.github/workflows/docs.yml). Packages: docs/requirements.txt.
+site_name: MQTT Bridge
+site_description: Send Normal Framework points to MQTT brokers in any topic and payload format.
+repo_url: https://github.com/normalframework/nf-mqtt-bridge
+repo_name: normalframework/nf-mqtt-bridge
+edit_uri: edit/main/docs/
+docs_dir: docs
+exclude_docs: |
+  PLAN.md
+  requirements.txt
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+    - search.highlight
+
+nav:
+  - Writing protocols: index.md
+  - Reference:
+      - Protocol format: protocol-format.md
+      - Templates: templates.md
+      - Behaviors: behaviors.md
+      - Providers: providers.md
+      - Microsoft SDLT broker: ms-sdlt-broker.md
+      - Internals: internals.md
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+validation:
+  links:
+    not_found: warn
+    anchors: warn
