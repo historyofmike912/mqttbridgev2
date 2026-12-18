@@ -1,0 +1,51 @@
+# End-to-end environment for test/e2e/live.test.js.
+#
+#   docker compose -f test/e2e/docker-compose.yml up -d                 # broker only (point at a live site)
+#   docker compose -f test/e2e/docker-compose.yml --profile nf up -d    # broker + a local NF
+#
+# The NF services follow the nf-sdk docker-compose-3.x-local.yml conventions: nf-full in host
+# network mode with its API on PORT (8080 here), and Normal's redis build (RediSearch +
+# RedisTimeSeries) on localhost:6379. Pulling the images needs access to
+# normalframework.azurecr.io (docker login normalframework.azurecr.io).
+#
+# With the nf profile: NF_URL=http://localhost:8080 MQTT_URL=mqtt://127.0.0.1:1883 npm run test:e2e:live
+# NF runs in host network mode, so it reaches the broker at 127.0.0.1:1883 as well.
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+      - "${MQTT_WS_PORT:-9001}:9001"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    restart: unless-stopped
+
+  nf:
+    profiles: [nf]
+    image: normalframework.azurecr.io/normalframework/nf-full:${NF_TAG:-3.10}
+    network_mode: host
+    depends_on:
+      - redis
+      - mosquitto
+    cap_add:
+      - NET_RAW
+      - SYS_CHROOT
+    environment:
+      - PORT=${NF_PORT:-8080}
+    volumes:
+      - nf-data:/var/nf
+    restart: unless-stopped
+
+  redis:
+    profiles: [nf]
+    image: normalframework.azurecr.io/normalframework/redis:${NF_TAG:-3.10}
+    ports:
+      - "6379:6379"
+    volumes:
+      - nf-redis:/data
+    restart: unless-stopped
+
+volumes:
+  nf-data:
+  nf-redis:
