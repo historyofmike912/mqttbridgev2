@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MQTT Bridge (dev mock)</title>
+    <script src="https://cdn.tailwindcss.com/3.4.16"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: { 'primary-light-purple': '#605AEA', 'primary-dark-purple': '#20144C', 'accent-secondary': '#ABDFE7' },
+            fontFamily: { sans: ['"Noto Sans"', 'system-ui', 'sans-serif'], mono: ['"Noto Sans Mono"', 'ui-monospace', 'monospace'] },
+          },
+        },
+      };
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&family=Noto+Sans+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- Runs the real UI against an in-browser mock of the NF files API and the admin hook.
+         Serve the static/ directory (e.g. `npx serve static` or `python3 -m http.server -d static`) and open /dev.html. -->
+    <div class="dev-banner">DEV MOCK: no NF connection; data lives in memory and resets on reload.</div>
+    <div id="app" style="height: calc(100vh - 24px)"><div class="boot">Loading…</div></div>
+    <script type="module">
+      import './dev/mock-api.mjs';
+      import './js/main.mjs';
+    </script>
+  </body>
+</html>
